@@ -25,6 +25,7 @@ pub enum CallType {
     Clip(i64),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     Phase1,
     Phase2,
@@ -43,6 +44,8 @@ impl Phase {
 pub struct Call {
     value: CallType,
     hp_tag: Option<Phase>,
+    /// Phase set (PS tag); only read with the experimental `phase_set` switch
+    phase_set: Option<i64>,
 }
 
 impl Call {
@@ -120,20 +123,64 @@ pub fn median_str_length(array: &[&Call], support: usize, require_spanning: bool
 
 fn from_record_with_target(
     record: &rust_htslib::bam::Record,
-    minlen: u32,
+    (read_start, read_end): (u32, u32),
     target_interval: &(u32, u32), // (start, end)
-    no_extend: bool,
+    genotype: &crate::call::GenotypeConfig,
 ) -> Call {
     // Pre-compute STR calls for all overlapping targets
     let &(target_start, target_end) = target_interval;
 
     // Calculate STR call using the original coordinates, optionally with 10bp analysis padding
-    let (analysis_start, analysis_end) = if no_extend {
+    let (analysis_start, analysis_end) = if genotype.no_extend {
         (target_start, target_end)
     } else {
         (target_start.saturating_sub(10), target_end + 10)
     };
-    calculate_str_call_for_region(record, minlen, analysis_start, analysis_end)
+    let mut call =
+        calculate_str_call_for_region(record, genotype.minlen, analysis_start, analysis_end);
+
+    // A read whose alignment ends inside the locus (or too close to it) did not measure the
+    // whole repeat, so it cannot be a spanning read even without a clip there
+    if let Some(margin) = genotype.read_filters.span_margin
+        && let CallType::Span(v) = call.value
+        && !covers_locus((read_start, read_end), (target_start, target_end), margin)
+    {
+        call.value = CallType::Clip(v);
+    }
+    if genotype.read_filters.phase_set {
+        call.phase_set = record.aux(b"PS").ok().and_then(|aux| match aux {
+            rust_htslib::bam::record::Aux::I8(v) => Some(i64::from(v)),
+            rust_htslib::bam::record::Aux::U8(v) => Some(i64::from(v)),
+            rust_htslib::bam::record::Aux::I16(v) => Some(i64::from(v)),
+            rust_htslib::bam::record::Aux::U16(v) => Some(i64::from(v)),
+            rust_htslib::bam::record::Aux::I32(v) => Some(i64::from(v)),
+            rust_htslib::bam::record::Aux::U32(v) => Some(i64::from(v)),
+            _ => None,
+        });
+    }
+    call
+}
+
+/// Whether an alignment reaches at least `margin` bases beyond both ends of the locus
+fn covers_locus((read_start, read_end): (u32, u32), (start, end): (u32, u32), margin: u32) -> bool {
+    read_start.saturating_add(margin) <= start && read_end >= end.saturating_add(margin)
+}
+
+/// The phase set with the most HP-tagged reads at a locus (ties go to the smallest PS, so the
+/// choice does not depend on read order), or `None` when no tagged read carries a PS
+fn majority_phase_set(calls: &[Call]) -> Option<i64> {
+    let mut counts: HashMap<i64, usize> = HashMap::new();
+    for c in calls {
+        if c.hp_tag.is_some()
+            && let Some(ps) = c.phase_set
+        {
+            *counts.entry(ps).or_default() += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
+        .map(|(ps, _)| ps)
 }
 
 /// Retrieve pre-computed STR call for a specific target region
@@ -218,9 +265,9 @@ fn calculate_str_call_for_region(
     });
 
     if clipped {
-        Call { value: CallType::Clip(call), hp_tag }
+        Call { value: CallType::Clip(call), hp_tag, phase_set: None }
     } else {
-        Call { value: CallType::Span(call), hp_tag }
+        Call { value: CallType::Span(call), hp_tag, phase_set: None }
     }
 }
 
@@ -347,14 +394,26 @@ fn process_target_from_read_info(
             None => return Err(format!("Insufficient support: {} < {}", 0, genotype.support)),
         };
 
+        // HP=1 in one phase set and HP=1 in another are not the same haplotype: with the
+        // phase_set switch, only tags from the best-supported phase set are used, and reads
+        // tagged in other phase sets count as untagged
+        let selected_ps = if genotype.read_filters.phase_set {
+            majority_phase_set(repeat_calls)
+        } else {
+            None
+        };
         for c in repeat_calls.iter() {
+            let hp_tag = match (selected_ps, c.phase_set) {
+                (Some(selected), Some(ps)) if ps != selected => None,
+                _ => c.hp_tag,
+            };
             // Check for phasing information
-            match c.hp_tag {
+            match hp_tag {
                 Some(Phase::Phase1) => phase1_calls.push(c),
                 Some(Phase::Phase2) => phase2_calls.push(c),
                 None => unphased_calls.push(c),
             }
-            if c.hp_tag.is_some() {
+            if hp_tag.is_some() {
                 found_hp_tags = true;
             }
         }
@@ -474,6 +533,11 @@ pub fn process_batch_with_reader(
                 if record.mapq() <= 10 {
                     continue;
                 }
+                if genotype.read_filters.skip_supplementary
+                    && (record.is_secondary() || record.is_supplementary())
+                {
+                    continue;
+                }
                 let read_start = record.reference_start() as u32;
                 let read_end = record.reference_end() as u32;
 
@@ -486,9 +550,9 @@ pub fn process_batch_with_reader(
                     if read_start < repeat.end && read_end > repeat.start {
                         let call = from_record_with_target(
                             &record,
-                            genotype.minlen,
+                            (read_start, read_end),
                             &(repeat.start, repeat.end),
-                            genotype.no_extend,
+                            genotype,
                         );
 
                         calls_map
@@ -613,6 +677,11 @@ pub fn process_batch_with_dedicated_reader(
                 if record.mapq() <= 10 {
                     continue;
                 }
+                if genotype.read_filters.skip_supplementary
+                    && (record.is_secondary() || record.is_supplementary())
+                {
+                    continue;
+                }
                 let read_start = record.reference_start() as u32;
                 let read_end = record.reference_end() as u32;
 
@@ -625,9 +694,9 @@ pub fn process_batch_with_dedicated_reader(
                     if read_start < repeat.end && read_end > repeat.start {
                         let call = from_record_with_target(
                             &record,
-                            genotype.minlen,
+                            (read_start, read_end),
                             &(repeat.start, repeat.end),
-                            genotype.no_extend,
+                            genotype,
                         );
 
                         calls_map
@@ -762,13 +831,14 @@ mod tests {
             no_extend: false,
             imbalance: None,
             haploid: None,
+            read_filters: Default::default(),
         }
     }
 
     fn run(n_reads: usize, support: usize) -> Result<(Genotype, bool), String> {
         let repeat = RepeatInterval { chrom_id: 0, start: 100, end: 200, info: "".into() };
         let calls = (0..n_reads)
-            .map(|i| Call { value: CallType::Span(i as i64 * 10), hp_tag: None })
+            .map(|i| Call { value: CallType::Span(i as i64 * 10), hp_tag: None, phase_set: None })
             .collect();
         let mut batch_calls = HashMap::from([((100, 200), calls)]);
         process_target_from_read_info(&mut batch_calls, &repeat, &unphased_config(support), "chr1")
@@ -788,7 +858,7 @@ mod tests {
         let chrom_id = mapper.get_or_insert("chrX");
         let repeat = RepeatInterval { chrom_id, start: 100, end: 200, info: ".".into() };
         let calls = (0..4)
-            .map(|i| Call { value: CallType::Span(10 + i), hp_tag: None })
+            .map(|i| Call { value: CallType::Span(10 + i), hp_tag: None, phase_set: None })
             .collect();
         let mut batch_calls = HashMap::from([((100, 200), calls)]);
         let config = GenotypeConfig { haploid: Some(vec!["chrX".into()]), ..unphased_config(3) };
@@ -846,23 +916,84 @@ mod tests {
 
     /// Runs phased mode on reads given as (length, HP tag), with HP 0 meaning untagged
     fn run_phased(reads: &[(i64, u8)]) -> Genotype {
+        let with_ps: Vec<_> = reads.iter().map(|&(v, hp)| (v, hp, None)).collect();
+        run_phased_with_ps(&with_ps, false)
+    }
+
+    /// Runs phased mode on reads given as (length, HP tag, PS tag)
+    fn run_phased_with_ps(reads: &[(i64, u8, Option<i64>)], phase_set: bool) -> Genotype {
         let repeat = RepeatInterval { chrom_id: 0, start: 100, end: 200, info: "".into() };
         let calls = reads
             .iter()
-            .map(|&(v, hp)| Call {
+            .map(|&(v, hp, ps)| Call {
                 value: CallType::Span(v),
                 hp_tag: match hp {
                     1 => Some(Phase::Phase1),
                     2 => Some(Phase::Phase2),
                     _ => None,
                 },
+                phase_set: ps,
             })
             .collect();
         let mut batch_calls = HashMap::from([((100, 200), calls)]);
-        let config = GenotypeConfig { unphased: false, ..unphased_config(3) };
+        let config = GenotypeConfig {
+            unphased: false,
+            read_filters: crate::call::ReadFilters { phase_set, ..Default::default() },
+            ..unphased_config(3)
+        };
         process_target_from_read_info(&mut batch_calls, &repeat, &config, "chr1")
             .unwrap()
             .0
+    }
+
+    #[test]
+    fn test_phase_set_switch_uses_only_the_majority_phase_set() {
+        // PS 7 carries the locus (12 vs 0); PS 9 has three reads whose HP=1 is not PS 7's HP=1
+        let reads = [
+            (12, 1, Some(7)),
+            (12, 1, Some(7)),
+            (12, 1, Some(7)),
+            (0, 2, Some(7)),
+            (0, 2, Some(7)),
+            (0, 2, Some(7)),
+            (0, 2, Some(7)),
+            (40, 1, Some(9)),
+            (40, 1, Some(9)),
+            (40, 1, Some(9)),
+        ];
+        let g = run_phased_with_ps(&reads, true);
+        assert_eq!((g.phase1, g.phase2), (12.0, 0.0));
+        assert_eq!(g.support, [3, 4]);
+
+        // Without the switch, PS 9's reads are pooled into HP=1
+        let g = run_phased_with_ps(&reads, false);
+        assert_eq!(g.support, [6, 4]);
+    }
+
+    #[test]
+    fn test_majority_phase_set_ignores_untagged_reads_and_breaks_ties_by_value() {
+        let call = |hp: Option<Phase>, ps: Option<i64>| Call {
+            value: CallType::Span(0),
+            hp_tag: hp,
+            phase_set: ps,
+        };
+        let calls = [
+            call(Some(Phase::Phase1), Some(9)),
+            call(Some(Phase::Phase2), Some(5)),
+            call(None, Some(3)),
+            call(None, Some(3)),
+        ];
+        assert_eq!(majority_phase_set(&calls), Some(5));
+        assert_eq!(majority_phase_set(&[call(Some(Phase::Phase1), None)]), None);
+    }
+
+    #[test]
+    fn test_covers_locus_requires_margin_on_both_sides() {
+        assert!(covers_locus((80, 220), (100, 200), 20));
+        assert!(!covers_locus((81, 220), (100, 200), 20), "short of the left margin");
+        assert!(!covers_locus((80, 219), (100, 200), 20), "short of the right margin");
+        assert!(!covers_locus((150, 400), (100, 200), 0), "starts inside the locus");
+        assert!(covers_locus((100, 200), (100, 200), 0));
     }
 
     #[test]
