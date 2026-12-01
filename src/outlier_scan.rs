@@ -166,14 +166,21 @@ fn base_name(column: &str) -> &str {
 struct SampleAlleles {
     h1: Option<f64>,
     h2: Option<f64>,
+    /// H2 is `HAPLOID`: the sample has one allele here, so a missing H2 is not a dropout
+    haploid: bool,
 }
 
 impl SampleAlleles {
     fn present(&self) -> Vec<f64> {
         self.h1.into_iter().chain(self.h2).collect()
     }
+    /// Whether an allele the sample should have was not called
     fn missing(&self) -> bool {
-        self.h1.is_none() || self.h2.is_none()
+        self.h1.is_none() || (self.h2.is_none() && !self.haploid)
+    }
+    /// Number of alleles the sample has at this locus
+    fn expected(&self) -> usize {
+        if self.haploid { 1 } else { 2 }
     }
 }
 
@@ -195,7 +202,7 @@ struct Locus {
 }
 
 /// Parse one combined-file line into a locus, converting genotypes to absolute lengths.
-/// `NaN` is missing and is never coerced to zero.
+/// `NaN` is missing and is never coerced to zero; `HAPLOID` is an allele that does not exist.
 fn parse_locus(line: &str, n_samples: usize) -> Option<Locus> {
     let f: Vec<&str> = line.split('\t').collect();
     if f.len() < crate::filetype::STR_FIXED_COLUMNS + 2 {
@@ -231,16 +238,19 @@ fn parse_locus(line: &str, n_samples: usize) -> Option<Locus> {
     for pair in cols.chunks(2) {
         let h1 = parse(pair[0]);
         let h2 = pair.get(1).and_then(|s| parse(s));
+        let haploid = pair
+            .get(1)
+            .is_some_and(|s| crate::filetype::is_haploid_allele(s));
         if let Some(v) = h1 {
             sorted.push(v);
         }
         if let Some(v) = h2 {
             sorted.push(v);
         }
-        per_sample.push(SampleAlleles { h1, h2 });
+        per_sample.push(SampleAlleles { h1, h2, haploid });
     }
 
-    let total = per_sample.len() * 2;
+    let total = per_sample.iter().map(SampleAlleles::expected).sum();
     let called = sorted.len();
     sorted.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let sum: f64 = sorted.iter().sum();
@@ -836,6 +846,23 @@ mod tests {
         assert_eq!(l.total, 4);
         assert_eq!(l.sorted, vec![27.0, 30.0, 39.0]);
         assert_eq!(l.per_sample[1].h1, None, "NaN must stay missing");
+    }
+
+    #[test]
+    fn test_haploid_allele_is_not_a_dropout() {
+        // s0 is haploid and called, s1 is haploid and not called, s2 is diploid with one dropout
+        let line = "chrX\t100\t130\tCAG\t9\tHAPLOID\tNaN\tHAPLOID\t0\tNaN";
+        let l = parse_locus(line, 3).unwrap();
+        assert_eq!(l.called, 2);
+        assert_eq!(l.total, 4, "a haploid sample has one allele to call");
+
+        let config = ScanConfig { report_dropout: true, ..cfg(Method::Percentile) };
+        let dropouts: Vec<_> = scan_locus(&l, &config, &names(3), &None, &None)
+            .into_iter()
+            .filter(|r| r.event == "dropout")
+            .map(|r| (r.sample, r.allele))
+            .collect();
+        assert_eq!(dropouts, vec![("s1".to_string(), "both"), ("s2".to_string(), "one")]);
     }
 
     #[test]

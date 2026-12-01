@@ -23,6 +23,15 @@ pub struct GenotypeConfig {
     pub haploid: Option<Vec<String>>,
 }
 
+impl GenotypeConfig {
+    /// Whether `chromosome` was given to `--haploid`
+    pub fn is_haploid(&self, chromosome: &str) -> bool {
+        self.haploid
+            .as_ref()
+            .is_some_and(|chroms| chroms.iter().any(|c| c == chromosome))
+    }
+}
+
 /// Configuration for processing (threads, batching, etc.)
 #[derive(Clone, Debug)]
 pub struct ProcessingConfig {
@@ -40,6 +49,9 @@ pub struct Genotype {
     pub support: [usize; 2],
     /// Reads overlapping the locus, assigned to a haplotype or not
     pub depth: usize,
+    /// The locus is on a chromosome given to `--haploid`: phase1 holds the single allele and the
+    /// second haplotype is written as `HAPLOID` instead of a length
+    pub haploid: bool,
 }
 
 impl Ord for Genotype {
@@ -77,7 +89,11 @@ impl Genotype {
             self.repeat.end,
             self.repeat.info,
             self.phase1,
-            self.phase2
+            if self.haploid {
+                crate::filetype::HAPLOID_ALLELE.to_string()
+            } else {
+                self.phase2.to_string()
+            }
         )
     }
 

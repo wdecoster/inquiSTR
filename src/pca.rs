@@ -33,10 +33,13 @@ use rayon::prelude::*;
 use std::io::BufRead;
 use std::path::PathBuf;
 
-/// Parse a numeric field, treating NaN and empty as 0.0.
+/// Parse a numeric field, treating NaN and empty as 0.0. The haploid marker becomes NaN, an
+/// allele that does not exist, which `AlleleAggregation::aggregate` leaves out.
 /// Exits with an error for genuinely non-numeric values.
 fn parse_numeric_or_nan(field: &str, col: usize) -> f64 {
-    if field.eq_ignore_ascii_case("nan") || field.is_empty() {
+    if crate::filetype::is_haploid_allele(field) {
+        f64::NAN
+    } else if field.eq_ignore_ascii_case("nan") || field.is_empty() {
         0.0
     } else {
         field.parse().unwrap_or_else(|_| {
@@ -81,8 +84,12 @@ impl std::str::FromStr for AlleleAggregation {
 }
 
 impl AlleleAggregation {
-    /// Apply the aggregation method to H1 and H2 allele lengths
+    /// Apply the aggregation method to H1 and H2 allele lengths. A haploid locus (H2 is NaN, see
+    /// `parse_numeric_or_nan`) has only H1, which every method returns as is.
     pub fn aggregate(&self, h1_val: f64, h2_val: f64) -> f64 {
+        if h2_val.is_nan() {
+            return h1_val;
+        }
         match self {
             AlleleAggregation::Max => h1_val.max(h2_val),
             AlleleAggregation::Min => h1_val.min(h2_val),
@@ -557,8 +564,10 @@ fn sequential_feature_selection(
             // Quick missing data check (both alleles missing)
             let h1_missing =
                 fields[h1_idx].eq_ignore_ascii_case("nan") || fields[h1_idx].is_empty();
-            let h2_missing =
-                fields[h2_idx].eq_ignore_ascii_case("nan") || fields[h2_idx].is_empty();
+            // A haploid locus has no second allele, so it is missing when H1 is
+            let h2_missing = fields[h2_idx].eq_ignore_ascii_case("nan")
+                || fields[h2_idx].is_empty()
+                || crate::filetype::is_haploid_allele(fields[h2_idx]);
 
             if h1_missing && h2_missing {
                 missing_samples += 1;
@@ -781,7 +790,10 @@ fn calculate_feature_score(
 
         // Quick missing data check (both alleles missing)
         let h1_missing = fields[h1_idx].eq_ignore_ascii_case("nan") || fields[h1_idx].is_empty();
-        let h2_missing = fields[h2_idx].eq_ignore_ascii_case("nan") || fields[h2_idx].is_empty();
+        // A haploid locus has no second allele, so it is missing when H1 is
+        let h2_missing = fields[h2_idx].eq_ignore_ascii_case("nan")
+            || fields[h2_idx].is_empty()
+            || crate::filetype::is_haploid_allele(fields[h2_idx]);
 
         if h1_missing && h2_missing {
             missing_samples += 1;
@@ -1417,6 +1429,21 @@ pub fn pca(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn test_haploid_allele_aggregates_to_h1() {
+        let h2 = parse_numeric_or_nan("HAPLOID", 5);
+        for method in [
+            AlleleAggregation::Max,
+            AlleleAggregation::Min,
+            AlleleAggregation::Sum,
+        ] {
+            assert_eq!(method.aggregate(-6.0, h2), -6.0, "{method:?}");
+        }
+        // A failed haploid call is 0.0, as a failed diploid call is
+        let h1 = parse_numeric_or_nan("NaN", 4);
+        assert_eq!(AlleleAggregation::Sum.aggregate(h1, h2), 0.0);
+    }
 
     #[test]
     fn test_pca_with_test_data() {

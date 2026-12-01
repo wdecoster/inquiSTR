@@ -44,7 +44,12 @@ chromosome  begin  end  info  <sample>_H1  <sample>_H2
 | `<sample>_H1` | STR length change relative to reference for haplotype 1 (bp) |
 | `<sample>_H2` | STR length change relative to reference for haplotype 2 (bp) |
 
-The allele length values (`H1`, `H2`) are the median length difference from the reference genome in base pairs, computed from all supporting reads assigned to that haplotype. Positive values indicate expansion, negative values indicate contraction. A value of `NaN` means insufficient reads met the support threshold, or the locus is on a haploid chromosome (in which case `H1` carries the single allele value and `H2` is always `NaN`).
+The allele length values (`H1`, `H2`) are the median length difference from the reference genome in base pairs, computed from all supporting reads assigned to that haplotype. Positive values indicate expansion, negative values indicate contraction. A value of `NaN` means insufficient reads met the support threshold. For loci on a chromosome given to `--haploid`, `H1` carries the single allele (or `NaN` when it could not be called) and `H2` is always `HAPLOID`: that haplotype does not exist, which is different from a haplotype that could not be called. Downstream commands treat `HAPLOID` as an allele that does not exist:
+
+- `filter --call-rate` and `outlier --min-call-rate` leave it out of the call rate, and `outlier --report-dropout` does not report it as a dropout.
+- `pca` (all `--aggregation` methods) and `assoc` use `H1` alone for that sample.
+- `query`, `plot` and `histogram` show it as `NaN` / leave it out.
+- `relate` needs two alleles per sample, so it skips the sample at haploid loci.
 
 ## Combined call file
 
@@ -71,4 +76,18 @@ Inputs lacking the fields are warned about rather than rejected.
 chromosome  begin  end  info  <sample1>_H1  <sample1>_H2  <sample2>_H1  <sample2>_H2  ...
 ```
 
-The first four columns are the same as in the individual call file. Each subsequent pair of columns (`_H1`, `_H2`) contains the allele lengths for one sample. Column order matches the order in which samples were provided to `inquiSTR combine`.
+The first four columns are the same as in the individual call file. Each subsequent pair of columns (`_H1`, `_H2`) contains the allele lengths for one sample. Column order matches the order in which samples were provided to `inquiSTR combine`. `HAPLOID` values are carried over unchanged, so a combined file can mix male samples called with `--haploid chrX,chrY` (`H2` is `HAPLOID` on those chromosomes) with female samples called without it.
+
+## VCF output (`call --vcf`)
+
+`inquiSTR call --vcf` writes a single-sample VCF to stdout instead of the TSV. Each locus is one `<STR>` record with `INFO` fields `END`, `SVTYPE=STR` and `SVLEN` (the largest length change), and these `FORMAT` fields:
+
+| Field | Description |
+|-------|-------------|
+| `GT` | Genotype: `1\|1` (both alleles equal), `1\|2` (alleles differ), `1/.` or `./1` (one allele called), `./.` (no call); `1` or `.` at loci on a `--haploid` chromosome |
+| `RB` | Allele lengths relative to the reference (bp); the `H1` and `H2` values, rounded |
+| `FRB` | Full allele lengths (bp): `RB` plus the reference interval length |
+| `SUPPORT` | Reads assigned to each haplotype |
+| `DP` | Reads overlapping the locus |
+
+`RB`, `FRB` and `SUPPORT` always have two values; at a haploid locus the second is `.` (or `0` for `SUPPORT`), for example `GT:RB:FRB:SUPPORT:DP` = `1:104,.:166,.:10,0:10`.

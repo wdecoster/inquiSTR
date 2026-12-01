@@ -145,7 +145,7 @@ Options:
       --batch-size <BATCH_SIZE>    Batch size in KB for grouping nearby STR targets [default: 50]
       --vcf                        Output VCF format to stdout instead of TSV
       --imbalance <IMBALANCE>      Fraction of reads to be assigned to the longer allele for --unphased genotyping (e.g. 0.2), between 0 and 1 exclusive, for example for target capture data with imbalanced allele coverage
-      --haploid <HAPLOID>          Comma-separated list of haploid chromosomes (e.g. chrX,chrY for a male sample)
+      --haploid <HAPLOID>          Comma-separated list of haploid chromosomes (e.g. chrX,chrY for a male sample); loci on these chromosomes are genotyped as single-allele, with H2 written as HAPLOID
   -h, --help                       Print help
 ```
 
@@ -174,7 +174,7 @@ When using `--unphased`, inquiSTR splits sorted read calls in half to assign the
 
 #### Haploid chromosomes
 
-For male samples, sex chromosomes (chrX, chrY) are haploid and should not be split into two haplotypes. Use `--haploid chrX,chrY` to treat loci on these chromosomes as single-allele: all reads are pooled regardless of HP tags, a single median is computed for H1, and H2 is reported as `NaN`. This avoids artificial splitting of a single haplotype into two alleles. For female samples, do not use `--haploid` since both X chromosomes are diploid. The PAR (pseudoautosomal region) is not treated specially.
+For male samples, sex chromosomes (chrX, chrY) are haploid and should not be split into two haplotypes. Use `--haploid chrX,chrY` to treat loci on these chromosomes as single-allele: all reads are pooled regardless of HP tags, a single median is computed for H1, and H2 is reported as `HAPLOID` (the haplotype does not exist, unlike `NaN`, which is a failed call). This avoids artificial splitting of a single haplotype into two alleles. With `--vcf`, these loci get a haploid genotype (`GT` `1`, or `.` for a no-call). Downstream commands treat `HAPLOID` as an allele that does not exist rather than a failed call (see [docs/OUTPUT_FORMATS.md](docs/OUTPUT_FORMATS.md)); for example, `filter --call-rate` does not count it as missing. For female samples, do not use `--haploid` since both X chromosomes are diploid. `batch --haploid` applies to every sample in the manifest, so for a mixed-sex cohort run males and females as separate batches and merge them with `inquiSTR combine`. The PAR (pseudoautosomal region) is not treated specially.
 
 The default output is a tab-separated file with one row per locus. See [Output File Formats](docs/OUTPUT_FORMATS.md) for a full description of the columns and metadata header. For a description of the genotyping algorithm, see [Call Algorithm](docs/CALL_ALGORITHM.md).
 
@@ -286,7 +286,7 @@ STR Genotyping Mode Options (default mode, without --unmapped):
       --max-locus <MAX_LOCUS>            Maximum locus size to consider
       --batch-size <BATCH_SIZE>          Batch size in KB for grouping nearby STR targets [default: 50]
       --imbalance <IMBALANCE>            Fraction of reads assigned to the longer allele for --unphased genotyping (e.g. 0.2)
-      --haploid <HAPLOID>                Comma-separated list of haploid chromosomes (e.g. chrX,chrY for a male sample)
+      --haploid <HAPLOID>                Comma-separated list of haploid chromosomes (e.g. chrX,chrY for a male sample); loci on these chromosomes are genotyped as single-allele, with H2 written as HAPLOID
 
   -h, --help                             Print help
 ```

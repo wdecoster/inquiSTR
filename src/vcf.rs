@@ -4,11 +4,7 @@ use std::io::{self, Write};
 /// supporting each haplotype and the read depth (see `Genotype::format_output_with_support`).
 const SUPPORT_COLUMNS: usize = crate::filetype::STR_MIN_COLUMNS + 3;
 
-/// Parse an allele length from the TSV. A no-call is written as `NaN`, which Rust's float parser
-/// accepts, so it has to be mapped to `None` explicitly to come out as a missing allele.
-fn parse_allele(s: &str) -> Option<f64> {
-    s.parse::<f64>().ok().filter(|v| v.is_finite())
-}
+use crate::filetype::{is_haploid_allele, parse_allele};
 
 struct SampleFields {
     gt: &'static str,
@@ -17,9 +13,34 @@ struct SampleFields {
     svlen: String,
 }
 
-fn sample_fields(phase1: Option<f64>, phase2: Option<f64>, interval_length: f64) -> SampleFields {
+/// `haploid` marks a locus on a chromosome given to `--haploid` (H2 is `HAPLOID`): its single
+/// allele sits in phase1, so the genotype is written with one allele (`1`, or `.` for a
+/// no-call) rather than as a diploid call with a missing second allele (`1/.`).
+fn sample_fields(
+    phase1: Option<f64>,
+    phase2: Option<f64>,
+    interval_length: f64,
+    haploid: bool,
+) -> SampleFields {
     let fmt = |v: f64| format!("{:.0}", v);
     let missing = ".".to_string();
+
+    if haploid {
+        return match phase1 {
+            None => SampleFields {
+                gt: ".",
+                rb: [missing.clone(), missing.clone()],
+                frb: [missing.clone(), missing.clone()],
+                svlen: missing,
+            },
+            Some(p1) => SampleFields {
+                gt: "1",
+                rb: [fmt(p1), missing.clone()],
+                frb: [fmt(p1 + interval_length), missing],
+                svlen: fmt(p1),
+            },
+        };
+    }
 
     match (phase1, phase2) {
         (None, None) => SampleFields {
@@ -52,7 +73,8 @@ fn sample_fields(phase1: Option<f64>, phase2: Option<f64>, interval_length: f64)
     }
 }
 
-/// Write VCF to stdout by reading from a TSV file (avoids keeping all genotypes in memory)
+/// Write VCF to stdout by reading from a TSV file (avoids keeping all genotypes in memory).
+/// Loci whose second allele is `HAPLOID` get a haploid genotype.
 pub fn write_vcf_to_stdout(
     tsv_path: &std::path::Path,
     sample: &str,
@@ -178,7 +200,8 @@ pub fn write_vcf_to_stdout(
         let phase2 = parse_allele(phase2_str);
         let support = &fields[crate::filetype::STR_MIN_COLUMNS..];
 
-        let s = sample_fields(phase1, phase2, (end - start) as f64);
+        let haploid = is_haploid_allele(phase2_str);
+        let s = sample_fields(phase1, phase2, (end - start) as f64, haploid);
 
         let info = format!("END={};SVTYPE=STR;SVLEN={}", end, s.svlen);
         let sample_data = format!(
@@ -213,7 +236,7 @@ mod tests {
 
     #[test]
     fn test_nocall_writes_missing_genotype() {
-        let s = sample_fields(parse_allele("NaN"), parse_allele("NaN"), 30.0);
+        let s = sample_fields(parse_allele("NaN"), parse_allele("NaN"), 30.0, false);
         assert_eq!(s.gt, "./.");
         assert_eq!(s.rb, [".".to_string(), ".".to_string()]);
         assert_eq!(s.frb, [".".to_string(), ".".to_string()]);
@@ -222,10 +245,21 @@ mod tests {
 
     #[test]
     fn test_one_allele_nocall() {
-        let s = sample_fields(parse_allele("6"), parse_allele("NaN"), 30.0);
+        let s = sample_fields(parse_allele("6"), parse_allele("NaN"), 30.0, false);
         assert_eq!(s.gt, "1/.");
         assert_eq!(s.rb, ["6".to_string(), ".".to_string()]);
         assert_eq!(s.frb, ["36".to_string(), ".".to_string()]);
+    }
+
+    #[test]
+    fn test_haploid_locus_writes_single_allele_genotype() {
+        let s = sample_fields(parse_allele("104"), parse_allele("HAPLOID"), 62.0, true);
+        assert_eq!(s.gt, "1");
+        assert_eq!(s.rb, ["104".to_string(), ".".to_string()]);
+        assert_eq!(s.frb, ["166".to_string(), ".".to_string()]);
+
+        let s = sample_fields(parse_allele("NaN"), parse_allele("HAPLOID"), 62.0, true);
+        assert_eq!(s.gt, ".");
     }
 
     #[test]

@@ -420,6 +420,24 @@ fn filter_columns(line: &str, selected_indices: &[usize]) -> String {
         .join("\t")
 }
 
+/// Fraction of alleles at a locus that were called. A `HAPLOID` marker is an allele that does not
+/// exist, not one that failed to be called, so it counts towards neither side.
+fn allele_call_rate(alleles: &[&str]) -> f64 {
+    let expected = alleles
+        .iter()
+        .filter(|a| !crate::filetype::is_haploid_allele(a))
+        .count();
+    let called = alleles
+        .iter()
+        .filter(|a| crate::filetype::parse_allele(a).is_some())
+        .count();
+    if expected == 0 {
+        1.0
+    } else {
+        called as f64 / expected as f64
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn filter(
     input: PathBuf,
@@ -671,24 +689,10 @@ pub fn filter(
         // 4. Call rate filter (only for combined files)
         if let Some(rate) = call_rate
             && is_combined
+            && allele_call_rate(&alleles) < rate
         {
-            let total_samples = alleles.len();
-            let genotyped_samples = alleles
-                .iter()
-                .filter(|&&a| {
-                    if let Ok(val) = a.parse::<f64>() {
-                        val.is_finite()
-                    } else {
-                        false
-                    }
-                })
-                .count();
-
-            let actual_rate = genotyped_samples as f64 / total_samples as f64;
-            if actual_rate < rate {
-                filtered_by_call_rate += 1;
-                continue;
-            }
+            filtered_by_call_rate += 1;
+            continue;
         }
 
         // 5. Coefficient of variation filter (only for combined files)
@@ -758,4 +762,18 @@ pub fn filter(
         passed_loci,
         (passed_loci as f64 / total_loci as f64) * 100.0
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_call_rate_ignores_haploid_alleles() {
+        // A male sample on chrX (one allele, HAPLOID) next to a fully called female sample
+        assert_eq!(allele_call_rate(&["10", "HAPLOID", "12", "14"]), 1.0);
+        // A failed haploid call is still missing
+        assert_eq!(allele_call_rate(&["NaN", "HAPLOID", "12", "14"]), 2.0 / 3.0);
+        assert_eq!(allele_call_rate(&["10", "NaN", "12", "14"]), 0.75);
+    }
 }

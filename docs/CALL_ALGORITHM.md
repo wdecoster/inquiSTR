@@ -56,7 +56,7 @@ The genotype value for each haplotype is the **median** call value across its as
 4. Otherwise, supplement spanning reads with the largest soft-clip calls until `--support` is reached.
 5. Return the median of the selected values.
 
-The output values are in base pairs relative to the reference. A value of `0` means no net length change; positive values are expansions; negative values are contractions; `NaN` means the locus could not be called (insufficient support).
+The output values are in base pairs relative to the reference. A value of `0` means no net length change; positive values are expansions; negative values are contractions; `NaN` means the locus could not be called (insufficient support). With `--haploid`, loci on the listed chromosomes pool all reads into one allele (`H1`) and write `HAPLOID` for `H2`.
 
 ## Step 6: Output
 

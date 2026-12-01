@@ -105,7 +105,8 @@ fn scan_loci(config: LocusSearchConfig, stop_at_first: bool) -> Vec<LocusMatch> 
             let values: Vec<f64> = splitline
                 .iter()
                 .skip(crate::filetype::STR_FIXED_COLUMNS) // Skip chr, start, end, info
-                .map(|number| number.parse::<f64>().expect("Failed parsing lengths"))
+                // No-calls and the haploid marker have no length
+                .map(|number| crate::filetype::parse_allele(number).unwrap_or(f64::NAN))
                 .collect();
 
             results.push(LocusMatch {
@@ -290,6 +291,15 @@ mod tests {
         // Different chromosome.
         let other = find_overlapping_loci(config(path, "chr2:100-200", OverlapStrategy::Overlap));
         assert!(other.is_empty());
+    }
+
+    #[test]
+    fn test_haploid_allele_is_read_as_missing() {
+        let body = "chromosome\tbegin\tend\tinfo\ts1_H1\ts1_H2\nchrX\t100\t200\t.\t10\tHAPLOID\n";
+        let f = temp_combined(body);
+        let found = find_locus(config(f.path(), "chrX:150-160", OverlapStrategy::Overlap)).unwrap();
+        assert_eq!(found.values[0], 10.0);
+        assert!(found.values[1].is_nan());
     }
 
     #[test]

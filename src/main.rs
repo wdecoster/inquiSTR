@@ -175,7 +175,7 @@ struct BatchStrArgs {
     #[clap(long, value_parser = parse_imbalance)]
     imbalance: Option<f64>,
 
-    /// Comma-separated list of haploid chromosomes (e.g. chrX,chrY for a male sample); loci on these chromosomes are genotyped as single-allele
+    /// Comma-separated list of haploid chromosomes (e.g. chrX,chrY for a male sample); loci on these chromosomes are genotyped as single-allele, with H2 written as HAPLOID
     #[clap(long, value_parser)]
     haploid: Option<String>,
 }
@@ -315,7 +315,7 @@ enum Commands {
         #[clap(long, value_parser = parse_imbalance)]
         imbalance: Option<f64>,
 
-        /// Comma-separated list of haploid chromosomes (e.g. chrX,chrY for a male sample); loci on these chromosomes are genotyped as single-allele
+        /// Comma-separated list of haploid chromosomes (e.g. chrX,chrY for a male sample); loci on these chromosomes are genotyped as single-allele, with H2 written as HAPLOID
         #[clap(long, value_parser)]
         haploid: Option<String>,
     },

@@ -257,11 +257,7 @@ fn process_target_from_read_info(
     chromosome: &str,
 ) -> Result<(Genotype, bool), String> {
     // Haploid path: pool all reads regardless of HP tags, produce single allele + NaN
-    if genotype
-        .haploid
-        .as_ref()
-        .is_some_and(|chroms| chroms.iter().any(|c| c == chromosome))
-    {
+    if genotype.is_haploid(chromosome) {
         let repeat_calls = match batch_calls.get(&(repeat.start, repeat.end)) {
             Some(calls) => calls,
             None => return Err(format!("Insufficient support: {} < {}", 0, genotype.support)),
@@ -285,6 +281,7 @@ fn process_target_from_read_info(
                 phase2: f64::NAN,
                 support: [n, 0],
                 depth: n,
+                haploid: true,
             },
             false,
         ));
@@ -322,6 +319,7 @@ fn process_target_from_read_info(
             Genotype {
                 repeat: repeat.clone(),
                 support: [hap1.len(), hap2.len()],
+                haploid: false,
                 depth,
                 // TODO: code below looks awful
                 phase1: median_str_length(
@@ -377,6 +375,7 @@ fn process_target_from_read_info(
                 Genotype {
                     repeat: repeat.clone(),
                     support: [phase1_calls.len(), phase2_calls.len()],
+                    haploid: false,
                     depth: total_reads,
                     phase1: median_str_length(
                         &phase1_calls,
@@ -406,6 +405,7 @@ fn process_target_from_read_info(
                 Genotype {
                     repeat: repeat.clone(),
                     support: [hap1.len(), hap2.len()],
+                    haploid: false,
                     depth: total_reads,
                     phase1: median_str_length(hap1, genotype.support, genotype.require_spanning),
                     phase2: median_str_length(hap2, genotype.support, genotype.require_spanning),
@@ -549,6 +549,7 @@ pub fn process_batch_with_reader(
                     depth: calls_map
                         .get(&(repeat.start, repeat.end))
                         .map_or(0, Vec::len),
+                    haploid: genotype.is_haploid(&batch.chromosome),
                 };
                 results.push(failed_genotype);
             }
@@ -687,6 +688,7 @@ pub fn process_batch_with_dedicated_reader(
                     depth: calls_map
                         .get(&(repeat.start, repeat.end))
                         .map_or(0, Vec::len),
+                    haploid: genotype.is_haploid(&batch.chromosome),
                 };
                 results.push(failed_genotype);
             }
@@ -778,6 +780,27 @@ mod tests {
         assert_eq!(g.phase1, 0.0);
         assert!(g.phase2.is_nan());
         assert_eq!(g.support, [1, 0]);
+    }
+
+    #[test]
+    fn test_haploid_locus_writes_haploid_marker() {
+        let mut mapper = crate::repeats::ChromosomeMapper::new();
+        let chrom_id = mapper.get_or_insert("chrX");
+        let repeat = RepeatInterval { chrom_id, start: 100, end: 200, info: ".".into() };
+        let calls = (0..4)
+            .map(|i| Call { value: CallType::Span(10 + i), hp_tag: None })
+            .collect();
+        let mut batch_calls = HashMap::from([((100, 200), calls)]);
+        let config = GenotypeConfig { haploid: Some(vec!["chrX".into()]), ..unphased_config(3) };
+
+        let (g, _) =
+            process_target_from_read_info(&mut batch_calls, &repeat, &config, "chrX").unwrap();
+        assert!(g.haploid);
+        assert_eq!(g.support, [4, 0]);
+        assert_eq!(g.format_output(&mapper), "chrX\t100\t200\t.\t11.5\tHAPLOID");
+
+        // Other chromosomes stay diploid
+        assert!(!config.is_haploid("chr1"));
     }
 
     /// A read starting at reference position 90 with a single indel inside the target (100-200)

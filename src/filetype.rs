@@ -14,6 +14,21 @@ pub const STR_FIXED_COLUMNS: usize = 4;
 /// Minimum number of columns in a valid individual STR file (chr, begin, end, info, H1, H2)
 pub const STR_MIN_COLUMNS: usize = STR_FIXED_COLUMNS + 2;
 
+/// Allele value written as H2 for loci on a chromosome given to `--haploid`: that haplotype does
+/// not exist, which is different from a haplotype that could not be called (`NaN`).
+pub const HAPLOID_ALLELE: &str = "HAPLOID";
+
+/// Whether an allele field is the haploid marker rather than a length or a no-call.
+pub fn is_haploid_allele(field: &str) -> bool {
+    field == HAPLOID_ALLELE
+}
+
+/// Parse an allele length field. A no-call (`NaN`, `.`, empty) and the haploid marker both give
+/// `None`: neither has a length.
+pub fn parse_allele(field: &str) -> Option<f64> {
+    field.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
 /// File types that can be detected from metadata headers
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum FileType {
