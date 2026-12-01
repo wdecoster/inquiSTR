@@ -16,7 +16,7 @@
 //!   already matches inquiSTR's convention.
 //!
 //! It handles single-sample VCFs (→ individual call file), multiple samples / multiple VCFs
-//! (→ combined file), and missing genotypes (→ NA).
+//! (→ combined file), and missing genotypes (→ NaN) and haploid genotypes (→ HAPLOID).
 
 use crate::errors::InquiSTRError;
 use crate::filetype::FileType;
@@ -41,7 +41,8 @@ impl VcfSource {
 }
 
 /// A single STR locus with per-sample genotype lengths already expressed as
-/// signed bp differences from the reference (or "NA").
+/// signed bp differences from the reference (`NaN` when missing, `HAPLOID` for the absent
+/// second allele of a haploid genotype).
 #[derive(Debug, Clone)]
 struct VcfVariant {
     chromosome: String,
@@ -81,7 +82,9 @@ fn detect_source(header_lines: &[String]) -> Option<VcfSource> {
 /// Compute the two inquiSTR haplotype length strings for one sample field.
 ///
 /// `width` is the locus interval width (`end - begin`), used only for TRGT to turn the
-/// absolute `AL` length into a reference-relative one. Returns ("NA", "NA") for missing data.
+/// absolute `AL` length into a reference-relative one. Missing data is `NaN`. A haploid genotype
+/// (a single GT allele, as written on male chrX/chrY) gives `HAPLOID` for the second haplotype; a
+/// sample field that is missing altogether (`.`) has unknown ploidy and gives `NaN` for both.
 fn haplotype_lengths(
     source: VcfSource,
     sample_fields: &[&str],
@@ -92,6 +95,7 @@ fn haplotype_lengths(
     let gt = sample_fields.get(gt_idx).copied().unwrap_or(".");
     let sep = if gt.contains('|') { '|' } else { '/' };
     let gt_alleles: Vec<&str> = gt.split(sep).collect();
+    let haploid = gt_alleles.len() == 1 && (gt != "." || sample_fields.len() > 1);
 
     // Length values are in genotype (haplotype) order. TRGT separates AL with ','; LongTR
     // separates GB with the phase character. Split on any of them to handle both.
@@ -104,15 +108,15 @@ fn haplotype_lengths(
     let value_at = |k: usize| -> String {
         // A missing GT allele means a missing haplotype.
         if gt_alleles.get(k).map(|a| *a == ".").unwrap_or(true) {
-            return "NA".to_string();
+            return "NaN".to_string();
         }
         let raw = match len_vals.get(k) {
             Some(v) if *v != "." && !v.is_empty() => *v,
-            _ => return "NA".to_string(),
+            _ => return "NaN".to_string(),
         };
         let parsed: i64 = match raw.parse() {
             Ok(v) => v,
-            Err(_) => return "NA".to_string(),
+            Err(_) => return "NaN".to_string(),
         };
         match source {
             // AL is the absolute allele length; report relative to the interval width.
@@ -122,7 +126,11 @@ fn haplotype_lengths(
         }
     };
 
-    (value_at(0), value_at(1))
+    if haploid {
+        (value_at(0), crate::filetype::HAPLOID_ALLELE.to_string())
+    } else {
+        (value_at(0), value_at(1))
+    }
 }
 
 /// Parse a VCF file and extract STR variants with per-sample inquiSTR lengths.
@@ -383,12 +391,12 @@ pub fn convert_vcf(vcf_files: Vec<PathBuf>) -> Result<(), InquiSTRError> {
             }
         }
 
-        // Write genotypes in sample order; loci absent from a sample's VCF are NA.
+        // Write genotypes in sample order; loci absent from a sample's VCF are NaN.
         for sample in &all_samples {
             if let Some((h1, h2)) = genotypes_by_sample.get(sample) {
                 print!("\t{}\t{}", h1, h2);
             } else {
-                print!("\tNA\tNA");
+                print!("\tNaN\tNaN");
             }
         }
         println!();
@@ -452,7 +460,7 @@ mod tests {
         let sf = ["."];
         assert_eq!(
             haplotype_lengths(VcfSource::Trgt, &sf, 0, Some(1), 95),
-            ("NA".to_string(), "NA".to_string())
+            ("NaN".to_string(), "NaN".to_string())
         );
     }
 
@@ -474,7 +482,34 @@ mod tests {
         let sf = [".|1", ".|5"];
         assert_eq!(
             haplotype_lengths(VcfSource::LongTr, &sf, 0, Some(1), 50),
-            ("NA".to_string(), "5".to_string())
+            ("NaN".to_string(), "5".to_string())
+        );
+    }
+
+    #[test]
+    fn test_haploid_genotype_writes_haploid_marker() {
+        // Male chrX: one GT allele
+        let sf = ["1", "120"];
+        assert_eq!(
+            haplotype_lengths(VcfSource::Trgt, &sf, 0, Some(1), 100),
+            ("20".to_string(), "HAPLOID".to_string())
+        );
+        let sf = ["1", "-4"];
+        assert_eq!(
+            haplotype_lengths(VcfSource::LongTr, &sf, 0, Some(1), 50),
+            ("-4".to_string(), "HAPLOID".to_string())
+        );
+        // Haploid no-call: GT is a single '.' while the other fields are present
+        let sf = [".", "."];
+        assert_eq!(
+            haplotype_lengths(VcfSource::Trgt, &sf, 0, Some(1), 100),
+            ("NaN".to_string(), "HAPLOID".to_string())
+        );
+        // A missing sample field has unknown ploidy
+        let sf = ["."];
+        assert_eq!(
+            haplotype_lengths(VcfSource::Trgt, &sf, 0, Some(1), 100),
+            ("NaN".to_string(), "NaN".to_string())
         );
     }
 }

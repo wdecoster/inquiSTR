@@ -131,8 +131,8 @@ fn combine_str_files(calls: Vec<PathBuf>, _actual_threads: usize) {
 
         // The cohort-merge path must be checked too: incremental cohort building is the
         // workflow most likely to mix catalogs over time.
-        verify_provenance(&calls);
-        merge_combined_files(combined_files, individual_files);
+        let provenance = verify_provenance(&calls);
+        merge_combined_files(combined_files, individual_files, &provenance);
     } else {
         // All files are individual files - use original logic
         // Read and validate headers first
@@ -238,7 +238,11 @@ fn combine_target_kmer_files(calls: &[PathBuf], headers: &[String]) {
 }
 
 /// Merge multiple combined STR files and/or individual STR files
-fn merge_combined_files(combined_files: Vec<PathBuf>, individual_files: Vec<PathBuf>) {
+fn merge_combined_files(
+    combined_files: Vec<PathBuf>,
+    individual_files: Vec<PathBuf>,
+    provenance: &(Option<String>, Option<String>, Option<String>),
+) {
     use std::collections::HashMap;
 
     // Read the first combined file into memory
@@ -383,6 +387,7 @@ fn merge_combined_files(combined_files: Vec<PathBuf>, individual_files: Vec<Path
             merged_header.extend(&fields[crate::filetype::STR_FIXED_COLUMNS..]);
         }
 
+        print_combined_metadata(provenance);
         println!("{}", merged_header.join("\t"));
     } else {
         eprintln!("Warning: No headers detected in files");
@@ -933,6 +938,23 @@ fn read_and_validate_headers(calls: &[PathBuf]) -> Vec<String> {
 }
 
 /// Output the combined header line
+/// The `#` metadata block of a combined call file, shared by plain combining and cohort merging
+fn print_combined_metadata(provenance: &(Option<String>, Option<String>, Option<String>)) {
+    println!("# file_type=combined_call");
+    println!("# version={}", crate::VERSION);
+    println!("# command=combine");
+    // Carried through so the combined file remains checkable against later inputs
+    if let Some(v) = &provenance.0 {
+        println!("# catalog={}", v);
+    }
+    if let Some(v) = &provenance.1 {
+        println!("# catalog_sha256={}", v);
+    }
+    if let Some(v) = &provenance.2 {
+        println!("# genome_sha256={}", v);
+    }
+}
+
 fn output_combined_header(
     headers: &[String],
     provenance: &(Option<String>, Option<String>, Option<String>),
@@ -948,20 +970,7 @@ fn output_combined_header(
         std::process::exit(1);
     }
 
-    // Output file type metadata
-    println!("# file_type=combined_call");
-    println!("# version={}", crate::VERSION);
-    println!("# command=combine");
-    // Carried through so the combined file remains checkable against later inputs
-    if let Some(v) = &provenance.0 {
-        println!("# catalog={}", v);
-    }
-    if let Some(v) = &provenance.1 {
-        println!("# catalog_sha256={}", v);
-    }
-    if let Some(v) = &provenance.2 {
-        println!("# genome_sha256={}", v);
-    }
+    print_combined_metadata(provenance);
 
     // Start with chr, begin, end, info
     let mut combined_header = vec![

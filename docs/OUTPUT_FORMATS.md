@@ -47,8 +47,10 @@ chromosome  begin  end  info  <sample>_H1  <sample>_H2
 The allele length values (`H1`, `H2`) are the median length difference from the reference genome in base pairs, computed from all supporting reads assigned to that haplotype. Positive values indicate expansion, negative values indicate contraction. A value of `NaN` means insufficient reads met the support threshold. For loci on a chromosome given to `--haploid`, `H1` carries the single allele (or `NaN` when it could not be called) and `H2` is always `HAPLOID`: that haplotype does not exist, which is different from a haplotype that could not be called. Downstream commands treat `HAPLOID` as an allele that does not exist:
 
 - `filter --call-rate` and `outlier --min-call-rate` leave it out of the call rate, and `outlier --report-dropout` does not report it as a dropout.
-- `pca` (all `--aggregation` methods) and `assoc` use `H1` alone for that sample.
-- `query`, `plot` and `histogram` show it as `NaN` / leave it out.
+- `pca` leaves out every locus where any sample is `HAPLOID`: in a mixed-sex cohort, sex-chromosome loci separate samples by sex rather than by ancestry or batch.
+- `assoc` uses `H1` alone for that sample.
+- `query` prints it as `HAPLOID`; `plot` and `histogram` leave it out.
+- `convert` writes it for haploid genotypes (a single `GT` allele) in TRGT and LongTR VCFs.
 - `relate` needs two alleles per sample, so it skips the sample at haploid loci.
 
 ## Combined call file

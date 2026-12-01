@@ -40,7 +40,8 @@ pub fn query(combined: PathBuf, region: String) {
     }
 
     // Organize data by sample for display
-    let mut lengths: HashMap<String, Vec<f64>> = HashMap::new();
+    // Each value with whether it is the haploid marker, which is shown as such rather than NaN
+    let mut lengths: HashMap<String, Vec<(f64, bool)>> = HashMap::new();
     let mut matching_intervals = Vec::new();
 
     for locus_match in matches {
@@ -50,8 +51,17 @@ pub fn query(combined: PathBuf, region: String) {
         matching_intervals.push(interval_name);
 
         // Collect values by sample
-        for (sample_name, &value) in samples.iter().zip(locus_match.values.iter()) {
-            lengths.entry(sample_name.clone()).or_default().push(value);
+        let raw = locus_match
+            .raw_line
+            .split('\t')
+            .skip(crate::filetype::STR_FIXED_COLUMNS);
+        for ((sample_name, &value), field) in samples.iter().zip(locus_match.values.iter()).zip(raw)
+        {
+            let haploid = crate::filetype::is_haploid_allele(field);
+            lengths
+                .entry(sample_name.clone())
+                .or_default()
+                .push((value, haploid));
         }
     }
 
@@ -63,9 +73,9 @@ pub fn query(combined: PathBuf, region: String) {
             println!("name\t{}", matching_intervals[0]);
 
             // Sort samples by their STR length (descending, NaN values last)
-            let mut zipped: Vec<(String, Vec<f64>)> = lengths.into_iter().collect();
+            let mut zipped: Vec<(String, Vec<(f64, bool)>)> = lengths.into_iter().collect();
             zipped.sort_by(|(_, a), (_, b)| {
-                let (a, b) = (a[0], b[0]);
+                let (a, b) = (a[0].0, b[0].0);
                 match (a.is_nan(), b.is_nan()) {
                     (true, true) => std::cmp::Ordering::Equal,
                     (true, false) => std::cmp::Ordering::Greater, // NaN sorts last
@@ -75,7 +85,7 @@ pub fn query(combined: PathBuf, region: String) {
             });
 
             for (name, val) in zipped {
-                println!("{name}\t{length}", length = val[0]);
+                println!("{name}\t{length}", length = display(val[0]));
             }
         }
         _ => {
@@ -83,9 +93,18 @@ pub fn query(combined: PathBuf, region: String) {
             println!("name\t{}", matching_intervals.join("\t"));
 
             for (name, val) in lengths {
-                let length_strings: Vec<String> = val.iter().map(|x| x.to_string()).collect();
+                let length_strings: Vec<String> = val.iter().map(|&x| display(x)).collect();
                 println!("{name}\t{length}", length = length_strings.join("\t"));
             }
         }
+    }
+}
+
+/// A value as printed: its length, or `HAPLOID` for an allele that does not exist
+fn display((value, haploid): (f64, bool)) -> String {
+    if haploid {
+        crate::filetype::HAPLOID_ALLELE.to_string()
+    } else {
+        value.to_string()
     }
 }

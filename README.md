@@ -327,7 +327,7 @@ and can be used to restart a failed workflow or add new samples to an existing c
 
 ### `inquiSTR convert` - VCF to inquiSTR Format
 
-Convert VCF files from other STR genotyping tools to inquiSTR's TSV format. This enables use of inquiSTR's downstream analysis tools ([`inquiSTR outlier`](#inquistr-outlier---outlier-detection), [`inquiSTR association`](#inquistr-association---statistical-association-testing), [`inquiSTR pca`](#inquistr-pca---principal-component-analysis), etc.) with data from other callers. Please let me know if the tool does not work for a specific type of VCF, and I will look into it. Allele lengths are calculated as length(ALT) - length(REF), therefore negative values indicate contractions. Missing genotypes (./.) are converted to "NA".
+Convert VCF files from other STR genotyping tools to inquiSTR's TSV format. This enables use of inquiSTR's downstream analysis tools ([`inquiSTR outlier`](#inquistr-outlier---outlier-detection), [`inquiSTR association`](#inquistr-association---statistical-association-testing), [`inquiSTR pca`](#inquistr-pca---principal-component-analysis), etc.) with data from other callers. Please let me know if the tool does not work for a specific type of VCF, and I will look into it. Allele lengths are calculated as length(ALT) - length(REF), therefore negative values indicate contractions. Missing genotypes (./.) are converted to `NaN`, and haploid genotypes (a single allele, as on male chrX/chrY) get `HAPLOID` as their second allele, as with `inquiSTR call --haploid`.
 
 ```text
 Usage: inquiSTR convert <VCF>...
@@ -840,7 +840,7 @@ inquiSTR benchmark --test sample.inq.gz --truth truth.bed.gz --tier1 --match-ove
 
 ### `inquiSTR pca` - Principal Component Analysis
 
-Perform Principal Component Analysis (PCA) on combined STR data (from [`inquiSTR combine`](#inquistr-combine---multi-sample-analysis)) to identify population structure and sample relationships. This is particularly useful for large-scale genomic analyses and quality control. The `--aggregation` parameter controls how the two allele lengths (H1/H2) are combined for each sample. You can choose from the max, min or sum of the two alleles.
+Perform Principal Component Analysis (PCA) on combined STR data (from [`inquiSTR combine`](#inquistr-combine---multi-sample-analysis)) to identify population structure and sample relationships. This is particularly useful for large-scale genomic analyses and quality control. The `--aggregation` parameter controls how the two allele lengths (H1/H2) are combined for each sample. You can choose from the max, min or sum of the two alleles. Loci where any sample is `HAPLOID` (sex chromosomes of samples called with `--haploid`) are left out, so that sex does not drive the principal components; without `--haploid`, remove chrX/chrY from the combined file yourself if the cohort mixes sexes.
 
 ```text
 Usage: inquiSTR pca [OPTIONS] <COMBINED>

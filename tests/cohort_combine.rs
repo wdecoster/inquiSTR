@@ -62,6 +62,11 @@ fn header(path: &Path) -> String {
         .to_string()
 }
 
+/// Whether the file opens with the `combined_call` metadata that downstream commands check
+fn is_combined_call(path: &Path) -> bool {
+    std::fs::read_to_string(path).unwrap().lines().next() == Some("# file_type=combined_call")
+}
+
 #[test]
 fn cohort_expansion_and_merge_keep_their_data() {
     let dir = tempfile::tempdir().unwrap();
@@ -84,6 +89,10 @@ fn cohort_expansion_and_merge_keep_their_data() {
     assert!(h.contains("sC_H1"), "the added sample must reach the output");
     let data = rows(&expanded);
     assert_eq!(data.len(), 2, "expansion must keep every locus");
+    assert!(
+        is_combined_call(&expanded),
+        "an expanded cohort must stay a typed combined file"
+    );
     for row in &data {
         assert_eq!(
             row.split('\t').count(),
@@ -98,4 +107,5 @@ fn cohort_expansion_and_merge_keep_their_data() {
     let merged = dir.path().join("merged.inq");
     combine(&[&cohort, &cohort2], &merged);
     assert_eq!(rows(&merged).len(), 2, "merging cohorts must not discard the data");
+    assert!(is_combined_call(&merged), "a merged cohort must stay a typed combined file");
 }

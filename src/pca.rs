@@ -33,13 +33,10 @@ use rayon::prelude::*;
 use std::io::BufRead;
 use std::path::PathBuf;
 
-/// Parse a numeric field, treating NaN and empty as 0.0. The haploid marker becomes NaN, an
-/// allele that does not exist, which `AlleleAggregation::aggregate` leaves out.
+/// Parse a numeric field, treating NaN and empty as 0.0.
 /// Exits with an error for genuinely non-numeric values.
 fn parse_numeric_or_nan(field: &str, col: usize) -> f64 {
-    if crate::filetype::is_haploid_allele(field) {
-        f64::NAN
-    } else if field.eq_ignore_ascii_case("nan") || field.is_empty() {
+    if field.eq_ignore_ascii_case("nan") || field.is_empty() {
         0.0
     } else {
         field.parse().unwrap_or_else(|_| {
@@ -84,17 +81,30 @@ impl std::str::FromStr for AlleleAggregation {
 }
 
 impl AlleleAggregation {
-    /// Apply the aggregation method to H1 and H2 allele lengths. A haploid locus (H2 is NaN, see
-    /// `parse_numeric_or_nan`) has only H1, which every method returns as is.
+    /// Apply the aggregation method to H1 and H2 allele lengths
     pub fn aggregate(&self, h1_val: f64, h2_val: f64) -> f64 {
-        if h2_val.is_nan() {
-            return h1_val;
-        }
         match self {
             AlleleAggregation::Max => h1_val.max(h2_val),
             AlleleAggregation::Min => h1_val.min(h2_val),
             AlleleAggregation::Sum => h1_val + h2_val,
         }
+    }
+}
+
+/// Whether any sample is `HAPLOID` at this locus: a sex chromosome called with `--haploid`. Such
+/// loci are left out of the PCA, as they separate samples by sex rather than by ancestry or batch.
+fn is_haploid_locus(line: &str) -> bool {
+    line.split('\t')
+        .skip(crate::filetype::STR_FIXED_COLUMNS)
+        .any(crate::filetype::is_haploid_allele)
+}
+
+fn report_haploid_loci_skipped(skipped: usize) {
+    if skipped > 0 {
+        println!(
+            "Skipped {} loci with HAPLOID alleles (sex chromosomes called with --haploid)",
+            skipped
+        );
     }
 }
 
@@ -397,11 +407,16 @@ fn parse_combined_str_file_with_selection(
 
     // Single-pass approach for smaller datasets (no feature selection)
     let mut data_rows = Vec::new();
+    let mut haploid_skipped = 0;
 
     for (line_num, line_result) in lines.enumerate() {
         let line = line_result
             .map_err(|e| format!("Error reading line {}: {}", line_num + 2, e))
             .expect("IO error reading file");
+        if is_haploid_locus(&line) {
+            haploid_skipped += 1;
+            continue;
+        }
 
         let fields: Vec<&str> = line.trim().split('\t').collect();
 
@@ -433,6 +448,7 @@ fn parse_combined_str_file_with_selection(
         }
         data_rows.push(row_data);
     }
+    report_haploid_loci_skipped(haploid_skipped);
 
     if data_rows.is_empty() {
         eprintln!("ERROR: No data lines found after header.");
@@ -527,8 +543,13 @@ fn sequential_feature_selection(
         None
     };
 
+    let mut haploid_skipped = 0;
     for (region_idx, line_result) in lines.enumerate() {
         let line = line_result.expect("IO error reading file");
+        if is_haploid_locus(&line) {
+            haploid_skipped += 1;
+            continue;
+        }
         let fields: Vec<&str> = line.trim().split('\t').collect();
 
         // Quick validation
@@ -564,10 +585,8 @@ fn sequential_feature_selection(
             // Quick missing data check (both alleles missing)
             let h1_missing =
                 fields[h1_idx].eq_ignore_ascii_case("nan") || fields[h1_idx].is_empty();
-            // A haploid locus has no second allele, so it is missing when H1 is
-            let h2_missing = fields[h2_idx].eq_ignore_ascii_case("nan")
-                || fields[h2_idx].is_empty()
-                || crate::filetype::is_haploid_allele(fields[h2_idx]);
+            let h2_missing =
+                fields[h2_idx].eq_ignore_ascii_case("nan") || fields[h2_idx].is_empty();
 
             if h1_missing && h2_missing {
                 missing_samples += 1;
@@ -652,6 +671,7 @@ fn sequential_feature_selection(
         let final_msg = format!("Completed analysis of {} loci", feature_scores.len());
         pb.finish_with_message(final_msg);
     }
+    report_haploid_loci_skipped(haploid_skipped);
 
     // Sort and select top features
     feature_scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -689,13 +709,19 @@ fn parallel_feature_selection(
     let chunk_size = 10_000; // Process 10k lines at a time
     let mut chunk_buffer = Vec::with_capacity(chunk_size);
     let mut processed_count = 0;
+    let mut haploid_skipped = 0;
 
-    // Process file in chunks
+    // Process file in chunks. Skipped loci keep their line index free, which the loading pass
+    // uses to find the selected ones.
     for (idx, line_result) in lines.enumerate() {
         let line = line_result.unwrap_or_else(|e| {
             eprintln!("ERROR: Failed to read line {}: {}", idx + 2, e);
             std::process::exit(1);
         });
+        if is_haploid_locus(&line) {
+            haploid_skipped += 1;
+            continue;
+        }
         chunk_buffer.push((idx, line));
 
         // When chunk is full, process it in parallel
@@ -732,6 +758,7 @@ fn parallel_feature_selection(
         println!("Completed chunked processing. Total features scored: {}", all_scores.len());
     }
 
+    report_haploid_loci_skipped(haploid_skipped);
     println!(
         "Scored {} features using chunked parallel processing, selecting top {}",
         all_scores.len(),
@@ -790,10 +817,7 @@ fn calculate_feature_score(
 
         // Quick missing data check (both alleles missing)
         let h1_missing = fields[h1_idx].eq_ignore_ascii_case("nan") || fields[h1_idx].is_empty();
-        // A haploid locus has no second allele, so it is missing when H1 is
-        let h2_missing = fields[h2_idx].eq_ignore_ascii_case("nan")
-            || fields[h2_idx].is_empty()
-            || crate::filetype::is_haploid_allele(fields[h2_idx]);
+        let h2_missing = fields[h2_idx].eq_ignore_ascii_case("nan") || fields[h2_idx].is_empty();
 
         if h1_missing && h2_missing {
             missing_samples += 1;
@@ -1392,6 +1416,16 @@ pub fn pca(
     }
 
     let n_components = 2; // For now, stick to 2D visualization
+    if data_matrix.ncols() < n_components {
+        let feature_name = if is_kmer_file { "kmers" } else { "STR regions" };
+        eprintln!(
+            "ERROR: PCA needs at least {} {} with usable data, but only {} remain.",
+            n_components,
+            feature_name,
+            data_matrix.ncols()
+        );
+        std::process::exit(1);
+    }
 
     println!("Performing proper PCA with {} components...", n_components);
     let (pca_data, explained_variance, _eigenvectors) =
@@ -1428,21 +1462,57 @@ pub fn pca(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::path::PathBuf;
 
     #[test]
-    fn test_haploid_allele_aggregates_to_h1() {
-        let h2 = parse_numeric_or_nan("HAPLOID", 5);
-        for method in [
-            AlleleAggregation::Max,
-            AlleleAggregation::Min,
-            AlleleAggregation::Sum,
-        ] {
-            assert_eq!(method.aggregate(-6.0, h2), -6.0, "{method:?}");
+    fn test_haploid_loci_are_left_out() {
+        assert!(is_haploid_locus("chrX\t100\t200\t.\t10\tHAPLOID\t0\t5"));
+        assert!(!is_haploid_locus("chr1\t100\t200\t.\t10\tNaN\t0\t5"));
+
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        writeln!(f, "chromosome\tbegin\tend\tinfo\ta_H1\ta_H2\tb_H1\tb_H2").unwrap();
+        writeln!(f, "chr1\t100\t200\t.\t1\t2\t3\t4").unwrap();
+        writeln!(f, "chrX\t100\t200\t.\t9\tHAPLOID\t0\t5").unwrap();
+        writeln!(f, "chr2\t100\t200\t.\t5\t6\t2\t1").unwrap();
+        f.flush().unwrap();
+        let (matrix, samples) =
+            parse_combined_str_file_with_selection(f.path(), None, AlleleAggregation::Max);
+        assert_eq!(samples, vec!["a", "b"]);
+        assert_eq!(matrix.ncols(), 2, "the chrX locus must be left out");
+        assert_eq!(matrix[[0, 0]], 2.0);
+        assert_eq!(matrix[[0, 1]], 6.0);
+    }
+
+    #[test]
+    fn test_feature_selection_never_selects_haploid_loci() {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        writeln!(f, "chromosome\tbegin\tend\tinfo\ta_H1\ta_H2\tb_H1\tb_H2\tc_H1\tc_H2").unwrap();
+        for i in 0..20 {
+            let chrom = if i % 4 == 0 { "chrX" } else { "chr1" };
+            let h2 = if i % 4 == 0 {
+                "HAPLOID".to_string()
+            } else {
+                (i * 2).to_string()
+            };
+            writeln!(
+                f,
+                "{chrom}\t{}\t{}\t.\t{i}\t{h2}\t{}\t1\t3\t{}",
+                i * 100,
+                i * 100 + 50,
+                i + 7,
+                i % 5
+            )
+            .unwrap();
         }
-        // A failed haploid call is 0.0, as a failed diploid call is
-        let h1 = parse_numeric_or_nan("NaN", 4);
-        assert_eq!(AlleleAggregation::Sum.aggregate(h1, h2), 0.0);
+        f.flush().unwrap();
+        for selected in [
+            sequential_feature_selection(f.path(), 3, 100, AlleleAggregation::Max),
+            parallel_feature_selection(f.path(), 3, 100, AlleleAggregation::Max),
+        ] {
+            assert!(!selected.is_empty());
+            assert!(selected.iter().all(|i| i % 4 != 0), "{selected:?}");
+        }
     }
 
     #[test]
