@@ -257,65 +257,33 @@ impl TargetLoader {
         chrom_lengths: HashMap<String, u64>,
         max_locus: Option<u32>,
     ) -> Self {
-        use std::io::{BufRead, BufReader};
+        // utils::reader handles gzipped files
+        let reader = crate::utils::reader(region_file);
+        Self::from_reader(reader, chrom_lengths, max_locus, "BED file")
+    }
 
-        // Use utils::reader to handle gzipped files
-        let file_reader = crate::utils::reader(region_file);
-        let buf_reader = BufReader::new(file_reader);
-
-        // Check only the first non-empty, non-comment line to see if it's a header
-        // This avoids overhead on large BED files
-        let lines: Vec<String> = buf_reader
-            .lines()
-            .map(|l| l.expect("Error reading line from BED file"))
-            .collect();
-
-        let mut skipped_headers = 0;
-        let mut start_idx = 0;
-
-        // Find first non-empty, non-comment line
-        for (idx, line) in lines.iter().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-
-            // Check if this looks like a header (case-insensitive)
-            let first_field = trimmed.split('\t').next().unwrap_or("").to_lowercase();
-            let is_header = first_field.contains("chrom")
-                || first_field.contains("chr") && !first_field.starts_with("chr")
-                || first_field == "name"
-                || first_field == "id";
-
-            if is_header {
-                skipped_headers = 1;
-                start_idx = idx + 1;
-            }
-            break;
-        }
-
-        // Remove skipped lines
-        let filtered_lines: Vec<String> = lines
-            .into_iter()
-            .skip(start_idx)
-            .filter(|line| {
-                let trimmed = line.trim();
-                !trimmed.is_empty() && !trimmed.starts_with('#')
-            })
-            .collect();
-
-        // Join lines and parse as BED
-        let filtered_content = filtered_lines.join("\n");
-        let cursor = std::io::Cursor::new(filtered_content.as_bytes());
-        let mut reader = bed::Reader::new(cursor);
-
+    /// Parse a BED catalog from a stream, one line at a time, so peak memory stays at the
+    /// parsed intervals rather than copies of the whole (decompressed) file.
+    ///
+    /// Blank and `#` comment lines are skipped, and the first remaining line is dropped when it
+    /// looks like a header. `source` names the input in messages.
+    fn from_reader<R: std::io::BufRead>(
+        reader: R,
+        chrom_lengths: HashMap<String, u64>,
+        max_locus: Option<u32>,
+        source: &str,
+    ) -> Self {
+        let mut lines = CatalogLines::new(reader);
         let mut data = Vec::new();
         let mut filtered_count = 0;
         let mut chrom_mapper = ChromosomeMapper::new();
 
-        for record in reader.records() {
-            let rec =
-                record.expect("Error reading bed record. Is the file valid and tab-delimited?");
+        for record in bed::Reader::new(&mut lines).records() {
+            let rec = record.unwrap_or_else(|e| {
+                panic!(
+                    "Error reading bed record from {source}: {e}. Is it valid and tab-delimited?"
+                )
+            });
 
             let repeat = RepeatInterval::from_bed(&rec, &chrom_lengths, &mut chrom_mapper);
             if let Some(repeat) = repeat {
@@ -330,8 +298,8 @@ impl TargetLoader {
                 data.push(repeat);
             }
         }
-        if skipped_headers > 0 {
-            eprintln!("INFO: Skipped {} header line(s) in BED file", skipped_headers);
+        if lines.skipped_header {
+            eprintln!("INFO: Skipped 1 header line(s) in {source}");
         }
         if filtered_count > 0 {
             eprintln!(
@@ -470,28 +438,19 @@ impl TargetLoader {
                             }
                         }
                         Err(DownloadError::InMemoryData(data)) => {
-                            // Cache write failed but we have validated in-memory data.
-                            if cache_filename.ends_with(".gz") {
-                                match Self::decompress_gzip(&data) {
-                                    Ok(decompressed) => {
-                                        return Self::from_string_data(
-                                            &decompressed,
-                                            chrom_lengths,
-                                            max_locus,
-                                        );
-                                    }
-                                    Err(e) => {
-                                        eprintln!(
-                                            "ERROR: Failed to decompress gzipped catalog: {}",
-                                            e
-                                        );
-                                        std::process::exit(1);
-                                    }
-                                }
+                            // Cache write failed but we have validated in-memory data
+                            let source = "downloaded catalog";
+                            return if cache_filename.ends_with(".gz") {
+                                let decoder = flate2::read::MultiGzDecoder::new(data.as_slice());
+                                Self::from_reader(
+                                    std::io::BufReader::new(decoder),
+                                    chrom_lengths,
+                                    max_locus,
+                                    source,
+                                )
                             } else {
-                                let text = String::from_utf8_lossy(&data).to_string();
-                                return Self::from_string_data(&text, chrom_lengths, max_locus);
-                            }
+                                Self::from_reader(data.as_slice(), chrom_lengths, max_locus, source)
+                            };
                         }
                     }
                     break;
@@ -667,16 +626,32 @@ impl TargetLoader {
             .extension()
             .map(|e| e.eq_ignore_ascii_case("gz"))
             .unwrap_or(false);
-        let text = if is_gz {
-            Self::decompress_gzip(body)
-                .map_err(|e| format!("downloaded gzip catalog is corrupt or incomplete: {}", e))?
+        // Stream through the catalog: look for a record line, and for gzip read to the end so a
+        // truncated transfer still fails to decompress
+        let mut reader: Box<dyn std::io::BufRead> = if is_gz {
+            Box::new(std::io::BufReader::new(flate2::read::MultiGzDecoder::new(body)))
         } else {
-            String::from_utf8_lossy(body).into_owned()
+            Box::new(body)
         };
-        let has_record = text.lines().any(|l| {
-            let t = l.trim();
-            !t.is_empty() && !t.starts_with('#')
-        });
+        let corrupt =
+            |e: std::io::Error| format!("downloaded gzip catalog is corrupt or incomplete: {e}");
+        let mut has_record = false;
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line).map_err(corrupt)? == 0 {
+                break;
+            }
+            let t = String::from_utf8_lossy(&line);
+            let t = t.trim();
+            if !t.is_empty() && !t.starts_with('#') {
+                has_record = true;
+                break;
+            }
+        }
+        if has_record && is_gz {
+            std::io::copy(&mut reader, &mut std::io::sink()).map_err(corrupt)?;
+        }
         if has_record {
             Ok(())
         } else {
@@ -690,6 +665,7 @@ impl TargetLoader {
     /// concatenation of many independent gzip members, are decoded in full.
     /// A plain `GzDecoder` would stop after the first member and silently return
     /// only a small prefix of the catalog.
+    #[cfg(test)]
     fn decompress_gzip(data: &[u8]) -> Result<String, std::io::Error> {
         use flate2::read::MultiGzDecoder;
         use std::io::Read;
@@ -710,103 +686,91 @@ impl TargetLoader {
         max_locus: Option<u32>,
     ) -> Self {
         use flate2::read::MultiGzDecoder;
-        use std::io::Read;
-
         let file = std::fs::File::open(path).unwrap_or_else(|e| {
             eprintln!("ERROR: Failed to open gzipped BED file {}: {}", path, e);
             std::process::exit(1);
         });
 
-        let mut decoder = MultiGzDecoder::new(file);
-        let mut contents = String::new();
-        decoder.read_to_string(&mut contents).unwrap_or_else(|e| {
-            eprintln!("ERROR: Failed to decompress gzipped BED file {}: {}", path, e);
-            std::process::exit(1);
-        });
+        let decoder = std::io::BufReader::new(MultiGzDecoder::new(file));
+        Self::from_reader(decoder, chrom_lengths, max_locus, "BED file")
+    }
+}
 
-        Self::from_string_data(&contents, chrom_lengths, max_locus)
+/// The lines of a BED catalog that `bed::Reader` should see, read one at a time: blank and
+/// `#` comment lines are dropped (including indented ones, which the csv reader would not
+/// recognise), and so is the first remaining line when it looks like a header. Line endings are
+/// normalised to `\n`.
+struct CatalogLines<R> {
+    inner: R,
+    /// The current line, ready to hand out from `pos`
+    line: Vec<u8>,
+    pos: usize,
+    header_checked: bool,
+    skipped_header: bool,
+}
+
+impl<R: std::io::BufRead> CatalogLines<R> {
+    fn new(inner: R) -> Self {
+        CatalogLines {
+            inner,
+            line: Vec::new(),
+            pos: 0,
+            header_checked: false,
+            skipped_header: false,
+        }
     }
 
-    // Helper function to process data from string (for fallback)
-    fn from_string_data(
-        data: &str,
-        chrom_lengths: HashMap<String, u64>,
-        max_locus: Option<u32>,
-    ) -> Self {
-        // Check only the first non-empty, non-comment line to see if it's a header
-        let lines: Vec<&str> = data.lines().collect();
-        let mut skipped_headers = 0;
-        let mut start_idx = 0;
+    /// Whether the first data line of a catalog is a column header rather than a locus
+    fn is_header(trimmed: &str) -> bool {
+        let first_field = trimmed.split('\t').next().unwrap_or("").to_lowercase();
+        first_field.contains("chrom")
+            || first_field.contains("chr") && !first_field.starts_with("chr")
+            || first_field == "name"
+            || first_field == "id"
+    }
 
-        // Find first non-empty, non-comment line
-        for (idx, line) in lines.iter().enumerate() {
-            let trimmed = line.trim();
+    /// Load the next line to keep into `self.line`; returns false at the end of the input
+    fn next_line(&mut self) -> std::io::Result<bool> {
+        loop {
+            self.line.clear();
+            self.pos = 0;
+            if self.inner.read_until(b'\n', &mut self.line)? == 0 {
+                return Ok(false);
+            }
+            if self.line.last() == Some(&b'\n') {
+                self.line.pop();
+                if self.line.last() == Some(&b'\r') {
+                    self.line.pop();
+                }
+            }
+            let text = std::str::from_utf8(&self.line)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            let trimmed = text.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-
-            // Check if this looks like a header (case-insensitive)
-            let first_field = trimmed.split('\t').next().unwrap_or("").to_lowercase();
-            let is_header = first_field.contains("chrom")
-                || first_field.contains("chr") && !first_field.starts_with("chr")
-                || first_field == "name"
-                || first_field == "id";
-
-            if is_header {
-                skipped_headers = 1;
-                start_idx = idx + 1;
-            }
-            break;
-        }
-
-        // Filter lines: skip header and empty/comment lines
-        let filtered_lines: Vec<&str> = lines
-            .into_iter()
-            .skip(start_idx)
-            .filter(|line| {
-                let trimmed = line.trim();
-                !trimmed.is_empty() && !trimmed.starts_with('#')
-            })
-            .collect();
-
-        // Join lines and parse as BED
-        let filtered_content = filtered_lines.join("\n");
-        let cursor = std::io::Cursor::new(filtered_content.as_bytes());
-        let mut bed_reader = bed::Reader::new(cursor);
-
-        let mut data_vec = Vec::new();
-        let mut filtered_count = 0;
-        let mut chrom_mapper = ChromosomeMapper::new();
-
-        for record in bed_reader.records() {
-            let rec = record.expect("Error reading bed record from downloaded data");
-
-            let repeat = RepeatInterval::from_bed(&rec, &chrom_lengths, &mut chrom_mapper);
-            if let Some(repeat) = repeat {
-                // Filter by max_locus size if specified
-                let locus_size = repeat.end - repeat.start;
-                if let Some(max_size) = max_locus
-                    && locus_size > max_size
-                {
-                    filtered_count += 1;
+            if !self.header_checked {
+                self.header_checked = true;
+                if Self::is_header(trimmed) {
+                    self.skipped_header = true;
                     continue;
                 }
-                data_vec.push(repeat);
             }
+            self.line.push(b'\n');
+            return Ok(true);
         }
+    }
+}
 
-        if skipped_headers > 0 {
-            eprintln!("INFO: Skipped {} header line(s) in downloaded catalog", skipped_headers);
+impl<R: std::io::BufRead> std::io::Read for CatalogLines<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.line.len() && !self.next_line()? {
+            return Ok(0);
         }
-        if filtered_count > 0 {
-            eprintln!(
-                "INFO: Filtered out {} intervals larger than {} bp (max-locus limit)",
-                filtered_count,
-                max_locus.unwrap()
-            );
-        }
-
-        TargetLoader { num_intervals: data_vec.len(), data: data_vec, chrom_mapper }
+        let n = buf.len().min(self.line.len() - self.pos);
+        buf[..n].copy_from_slice(&self.line[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
     }
 }
 
@@ -1038,6 +1002,66 @@ mod tests {
 
         // Clean up
         std::fs::remove_file("test_temp_max_locus.bed").expect("Could not remove test file");
+    }
+
+    /// The (start, end, info) of every interval parsed from `bed`
+    fn parse(bed: &[u8]) -> Vec<(u32, u32, String)> {
+        let lengths = HashMap::from([("chr1".to_string(), 1_000_000u64)]);
+        let loader = TargetLoader::from_reader(bed, lengths, None, "test");
+        loader
+            .data
+            .iter()
+            .map(|r| (r.start, r.end, r.info.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn test_catalog_lines_skip_comments_blanks_and_header() {
+        let bed = b"# comment\n\n  # indented comment\nchrom\tstart\tend\tinfo\n\
+                    chr1\t100\t130\tCAG\n   \nchr1\t200\t240\tGT\n";
+        assert_eq!(parse(bed), vec![(100, 130, "CAG".into()), (200, 240, "GT".into())]);
+    }
+
+    #[test]
+    fn test_catalog_header_check_does_not_consume_a_data_line() {
+        assert_eq!(
+            parse(b"chr1\t100\t130\tCAG\nchr1\t200\t240\tGT"),
+            vec![(100, 130, "CAG".into()), (200, 240, "GT".into())]
+        );
+    }
+
+    #[test]
+    fn test_catalog_crlf_matches_lf() {
+        let lf = parse(b"chr1\t100\t130\tCAG\nchr1\t200\t240\tGT\n");
+        assert_eq!(parse(b"chr1\t100\t130\tCAG\r\nchr1\t200\t240\tGT\r\n"), lf);
+    }
+
+    #[test]
+    fn test_catalog_quoted_json_info_is_kept_whole() {
+        // adotto's last column is JSON, with quotes and commas
+        let bed = b"chr1\t100\t130\t[{\"motif\":\"CAG\",\"n\":2}]\n";
+        assert_eq!(parse(bed), vec![(100, 130, r#"[{"motif":"CAG","n":2}]"#.into())]);
+    }
+
+    #[test]
+    fn test_gzipped_catalog_reads_every_member() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        let member = |bytes: &[u8]| {
+            let mut e = GzEncoder::new(Vec::new(), Compression::default());
+            e.write_all(bytes).unwrap();
+            e.finish().unwrap()
+        };
+        let mut gz = tempfile::Builder::new()
+            .suffix(".bed.gz")
+            .tempfile()
+            .unwrap();
+        gz.write_all(&member(b"chr1\t100\t130\tCAG\n")).unwrap();
+        gz.write_all(&member(b"chr1\t200\t240\tGT\n")).unwrap();
+        gz.flush().unwrap();
+        let lengths = HashMap::from([("chr1".to_string(), 1_000_000u64)]);
+        let loader = TargetLoader::from_gzipped_bed(&gz.path().to_string_lossy(), lengths, None);
+        assert_eq!(loader.num_intervals, 2);
     }
 
     /// Test that all preset catalog URLs are accessible
