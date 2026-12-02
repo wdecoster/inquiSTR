@@ -42,6 +42,8 @@ On the first batch, inquiSTR scans up to 10 000 reads to confirm that HP tags ar
 
 If reads with `HP=1` and `HP=2` are both present, each haplotype is genotyped independently. If only one phase has reads, or none of the reads at the locus is tagged (e.g. in runs of homozygosity or gaps between phase blocks, where the phaser has no heterozygous variants to work with), all reads are pooled and split by rank order as in unphased mode.
 
+`HP` values are only comparable within one phase set (the `PS` tag): `HP=1` in one phase block need not be the same haplotype as `HP=1` in the next. When the HP-tagged reads at a locus carry more than one `PS` value, which happens near phase block boundaries, the tags are ignored and all reads are pooled and split by rank order as above. Reads without a `PS` tag do not trigger this, so data phased without phase sets are handled as before.
+
 ### Unphased mode (`--unphased`)
 
 All reads are sorted by call value and split at the midpoint into a lower half (H1) and an upper half (H2). With `--imbalance <FRACTION>`, the split point is adjusted so that the top `FRACTION` of reads (by call length) are assigned to H2 and the remainder to H1. For example, `--imbalance 0.2` puts the longest 20% of calls into H2 and the shortest 80% into H1. This is useful for target capture data where allele coverage may be unequal.

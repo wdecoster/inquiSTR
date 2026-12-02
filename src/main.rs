@@ -135,19 +135,11 @@ struct ReadFilterArgs {
     /// Count a read as spanning only if it aligns this many bp beyond both locus ends
     #[clap(long, hide = true)]
     span_margin: Option<u32>,
-
-    /// Split reads by length instead of HP tag at loci with reads from several PS
-    #[clap(long, hide = true)]
-    phase_set: bool,
 }
 
 impl From<ReadFilterArgs> for call::ReadFilters {
     fn from(a: ReadFilterArgs) -> Self {
-        call::ReadFilters {
-            skip_supplementary: a.skip_supplementary,
-            span_margin: a.span_margin,
-            phase_set: a.phase_set,
-        }
+        call::ReadFilters { skip_supplementary: a.skip_supplementary, span_margin: a.span_margin }
     }
 }
 

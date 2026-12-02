@@ -33,9 +33,6 @@ pub struct ReadFilters {
     /// A read only counts as spanning if its alignment covers this many bases beyond both ends of
     /// the locus; reads that do not are treated as clipped
     pub span_margin: Option<u32>,
-    /// When HP-tagged reads at a locus come from more than one phase set (PS), ignore the HP
-    /// tags and split all reads by length, as for a locus without phased reads
-    pub phase_set: bool,
 }
 
 impl ReadFilters {
@@ -46,11 +43,10 @@ impl ReadFilters {
             return None;
         }
         Some(format!(
-            "skip_supplementary={},span_margin={},phase_set={}",
+            "skip_supplementary={},span_margin={}",
             self.skip_supplementary,
             self.span_margin
                 .map_or("off".to_string(), |m| m.to_string()),
-            self.phase_set
         ))
     }
 }
