@@ -259,7 +259,7 @@ impl TargetLoader {
     ) -> Self {
         // utils::reader handles gzipped files
         let reader = crate::utils::reader(region_file);
-        Self::from_reader(reader, chrom_lengths, max_locus, "BED file")
+        Self::from_reader(reader, chrom_lengths, max_locus, region_file)
     }
 
     /// Parse a BED catalog from a stream, one line at a time, so peak memory stays at the
@@ -279,11 +279,22 @@ impl TargetLoader {
         let mut chrom_mapper = ChromosomeMapper::new();
 
         for record in bed::Reader::new(&mut lines).records() {
-            let rec = record.unwrap_or_else(|e| {
-                panic!(
-                    "Error reading bed record from {source}: {e}. Is it valid and tab-delimited?"
-                )
-            });
+            let rec = match record {
+                Ok(rec) => rec,
+                // Reading or decompressing failed (e.g. a truncated .gz): not a format problem
+                Err(e) if e.is_io_error() => {
+                    eprintln!("ERROR: Failed to read catalog {source}: {e}");
+                    eprintln!(
+                        "If this is a cached preset catalog, delete it so it is downloaded again."
+                    );
+                    std::process::exit(1);
+                }
+                Err(e) => {
+                    panic!(
+                        "Error reading bed record from {source}: {e}. Is it valid and tab-delimited?"
+                    )
+                }
+            };
 
             let repeat = RepeatInterval::from_bed(&rec, &chrom_lengths, &mut chrom_mapper);
             if let Some(repeat) = repeat {
@@ -626,54 +637,33 @@ impl TargetLoader {
             .extension()
             .map(|e| e.eq_ignore_ascii_case("gz"))
             .unwrap_or(false);
-        // Stream through the catalog: look for a record line, and for gzip read to the end so a
-        // truncated transfer still fails to decompress
+        // Stream through the whole catalog, so a truncated gzip transfer fails to decompress and
+        // a line the parser would reject as invalid UTF-8 is caught before it is cached
         let mut reader: Box<dyn std::io::BufRead> = if is_gz {
             Box::new(std::io::BufReader::new(flate2::read::MultiGzDecoder::new(body)))
         } else {
             Box::new(body)
         };
-        let corrupt =
-            |e: std::io::Error| format!("downloaded gzip catalog is corrupt or incomplete: {e}");
         let mut has_record = false;
         let mut line = Vec::new();
         loop {
             line.clear();
-            if reader.read_until(b'\n', &mut line).map_err(corrupt)? == 0 {
+            let n = reader
+                .read_until(b'\n', &mut line)
+                .map_err(|e| format!("downloaded gzip catalog is corrupt or incomplete: {e}"))?;
+            if n == 0 {
                 break;
             }
-            let t = String::from_utf8_lossy(&line);
-            let t = t.trim();
-            if !t.is_empty() && !t.starts_with('#') {
-                has_record = true;
-                break;
-            }
-        }
-        if has_record && is_gz {
-            std::io::copy(&mut reader, &mut std::io::sink()).map_err(corrupt)?;
+            let t = std::str::from_utf8(&line)
+                .map_err(|e| format!("downloaded catalog is not valid UTF-8: {e}"))?
+                .trim();
+            has_record |= !t.is_empty() && !t.starts_with('#');
         }
         if has_record {
             Ok(())
         } else {
             Err("downloaded catalog contains no records".to_string())
         }
-    }
-
-    /// Decompress gzipped data
-    ///
-    /// Uses `MultiGzDecoder` so that block-gzip (BGZF) catalogs, which are a
-    /// concatenation of many independent gzip members, are decoded in full.
-    /// A plain `GzDecoder` would stop after the first member and silently return
-    /// only a small prefix of the catalog.
-    #[cfg(test)]
-    fn decompress_gzip(data: &[u8]) -> Result<String, std::io::Error> {
-        use flate2::read::MultiGzDecoder;
-        use std::io::Read;
-
-        let mut decoder = MultiGzDecoder::new(data);
-        let mut decompressed = String::new();
-        decoder.read_to_string(&mut decompressed)?;
-        Ok(decompressed)
     }
 
     /// Read from a gzipped BED file
@@ -692,7 +682,7 @@ impl TargetLoader {
         });
 
         let decoder = std::io::BufReader::new(MultiGzDecoder::new(file));
-        Self::from_reader(decoder, chrom_lengths, max_locus, "BED file")
+        Self::from_reader(decoder, chrom_lengths, max_locus, path)
     }
 }
 
@@ -764,6 +754,9 @@ impl<R: std::io::BufRead> CatalogLines<R> {
 
 impl<R: std::io::BufRead> std::io::Read for CatalogLines<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         if self.pos >= self.line.len() && !self.next_line()? {
             return Ok(0);
         }
@@ -1044,6 +1037,23 @@ mod tests {
     }
 
     #[test]
+    fn test_catalog_header_like_line_after_data_is_kept() {
+        // Only the first data line can be a header; "id" later on is a (bad) record, not skipped
+        let lengths = HashMap::from([("chr1".to_string(), 1_000_000u64), ("id".to_string(), 10)]);
+        let bed: &[u8] = b"chr1\t100\t130\tCAG\nid\t1\t5\tx\n";
+        let loader = TargetLoader::from_reader(bed, lengths, None, "test");
+        assert_eq!(loader.num_intervals, 2);
+    }
+
+    #[test]
+    fn test_catalog_line_longer_than_read_buffer() {
+        // Longer than csv's 8 KiB buffer, so the line is handed out over several reads
+        let info = "A".repeat(100_000);
+        let bed = format!("chr1\t100\t130\t{info}\nchr1\t200\t240\tGT\n");
+        assert_eq!(parse(bed.as_bytes()), vec![(100, 130, info), (200, 240, "GT".into())]);
+    }
+
+    #[test]
     fn test_gzipped_catalog_reads_every_member() {
         use flate2::Compression;
         use flate2::write::GzEncoder;
@@ -1288,27 +1298,26 @@ mod tests {
         assert!(
             TargetLoader::validate_catalog_bytes(truncated, Path::new("catalog.bed.gz")).is_err()
         );
-    }
 
-    #[test]
-    fn test_decompress_multimember_gzip() {
-        // Block-gzip (BGZF) catalogs are a concatenation of independent gzip
-        // members. The decoder must read every member, not just the first one.
-        use flate2::Compression;
-        use flate2::write::GzEncoder;
+        // Also when the cut is near the end, after many records decompress fine
+        let many: String = (0..20_000)
+            .map(|i| format!("chr1\t{i}\t{}\tCAG\n", i + 30))
+            .collect();
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(many.as_bytes()).unwrap();
+        let gz = encoder.finish().unwrap();
+        assert!(TargetLoader::validate_catalog_bytes(&gz, Path::new("catalog.bed.gz")).is_ok());
+        for cut in [1, 4, 8, 100] {
+            let truncated = &gz[..gz.len() - cut];
+            assert!(
+                TargetLoader::validate_catalog_bytes(truncated, Path::new("catalog.bed.gz"))
+                    .is_err(),
+                "cut {cut} bytes from the end"
+            );
+        }
 
-        let member = |bytes: &[u8]| {
-            let mut e = GzEncoder::new(Vec::new(), Compression::default());
-            e.write_all(bytes).unwrap();
-            e.finish().unwrap()
-        };
-
-        let mut concatenated = member(b"chr1\t100\t200\tCAG\n");
-        concatenated.extend(member(b"chr2\t300\t400\tGT\n"));
-        concatenated.extend(member(b"chr3\t500\t600\tAT\n"));
-
-        let text = TargetLoader::decompress_gzip(&concatenated).expect("multi-member gzip decodes");
-        let records: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-        assert_eq!(records.len(), 3, "all gzip members must be decoded, got: {:?}", records);
+        // Invalid UTF-8 would fail to parse later, so it is not cached
+        let latin1 = b"chr1\t100\t200\tCA\xe9\n";
+        assert!(TargetLoader::validate_catalog_bytes(latin1, Path::new("catalog.bed")).is_err());
     }
 }
