@@ -166,21 +166,18 @@ fn covers_locus((read_start, read_end): (u32, u32), (start, end): (u32, u32), ma
     read_start.saturating_add(margin) <= start && read_end >= end.saturating_add(margin)
 }
 
-/// The phase set with the most HP-tagged reads at a locus (ties go to the smallest PS, so the
-/// choice does not depend on read order), or `None` when no tagged read carries a PS
-fn majority_phase_set(calls: &[Call]) -> Option<i64> {
-    let mut counts: HashMap<i64, usize> = HashMap::new();
-    for c in calls {
-        if c.hp_tag.is_some()
-            && let Some(ps) = c.phase_set
-        {
-            *counts.entry(ps).or_default() += 1;
-        }
+/// Whether the HP-tagged reads at a locus come from more than one phase set (PS). HP=1 in one
+/// phase set and HP=1 in another are not the same haplotype, so their tags cannot be combined.
+/// Reads without a PS are ignored.
+fn spans_multiple_phase_sets(calls: &[Call]) -> bool {
+    let mut tagged = calls
+        .iter()
+        .filter(|c| c.hp_tag.is_some())
+        .filter_map(|c| c.phase_set);
+    match tagged.next() {
+        Some(first) => tagged.any(|ps| ps != first),
+        None => false,
     }
-    counts
-        .into_iter()
-        .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
-        .map(|(ps, _)| ps)
 }
 
 /// Retrieve pre-computed STR call for a specific target region
@@ -395,25 +392,18 @@ fn process_target_from_read_info(
         };
 
         // HP=1 in one phase set and HP=1 in another are not the same haplotype: with the
-        // phase_set switch, only tags from the best-supported phase set are used, and reads
-        // tagged in other phase sets count as untagged
-        let selected_ps = if genotype.read_filters.phase_set {
-            majority_phase_set(repeat_calls)
-        } else {
-            None
-        };
+        // phase_set switch, a locus with tagged reads from several phase sets ignores the tags
+        // and falls through to the length split below
+        let ignore_hp = genotype.read_filters.phase_set && spans_multiple_phase_sets(repeat_calls);
         for c in repeat_calls.iter() {
-            let hp_tag = match (selected_ps, c.phase_set) {
-                (Some(selected), Some(ps)) if ps != selected => None,
-                _ => c.hp_tag,
-            };
+            let hp_tag = if ignore_hp { None } else { c.hp_tag };
             // Check for phasing information
             match hp_tag {
                 Some(Phase::Phase1) => phase1_calls.push(c),
                 Some(Phase::Phase2) => phase2_calls.push(c),
                 None => unphased_calls.push(c),
             }
-            if hp_tag.is_some() {
+            if c.hp_tag.is_some() {
                 found_hp_tags = true;
             }
         }
@@ -947,8 +937,8 @@ mod tests {
     }
 
     #[test]
-    fn test_phase_set_switch_uses_only_the_majority_phase_set() {
-        // PS 7 carries the locus (12 vs 0); PS 9 has three reads whose HP=1 is not PS 7's HP=1
+    fn test_phase_set_switch_splits_by_length_across_phase_sets() {
+        // PS 7 tags 12 vs 0; PS 9's HP=1 reads (40) are not PS 7's HP=1
         let reads = [
             (12, 1, Some(7)),
             (12, 1, Some(7)),
@@ -956,35 +946,58 @@ mod tests {
             (0, 2, Some(7)),
             (0, 2, Some(7)),
             (0, 2, Some(7)),
-            (0, 2, Some(7)),
+            (40, 1, Some(9)),
             (40, 1, Some(9)),
             (40, 1, Some(9)),
             (40, 1, Some(9)),
         ];
+        // With the switch, HP tags are ignored and all ten reads are split by length rank
         let g = run_phased_with_ps(&reads, true);
-        assert_eq!((g.phase1, g.phase2), (12.0, 0.0));
-        assert_eq!(g.support, [3, 4]);
+        assert_eq!(g.support, [5, 5]);
+        assert_eq!((g.phase1, g.phase2), (0.0, 40.0));
 
         // Without the switch, PS 9's reads are pooled into HP=1
         let g = run_phased_with_ps(&reads, false);
-        assert_eq!(g.support, [6, 4]);
+        assert_eq!(g.support, [7, 3]);
     }
 
     #[test]
-    fn test_majority_phase_set_ignores_untagged_reads_and_breaks_ties_by_value() {
+    fn test_phase_set_switch_keeps_hp_within_one_phase_set() {
+        // One phase set, plus untagged reads with another PS and tagged reads without one
+        let reads = [
+            (12, 1, Some(7)),
+            (12, 1, Some(7)),
+            (12, 1, None),
+            (0, 2, Some(7)),
+            (0, 2, Some(7)),
+            (0, 2, Some(7)),
+            (40, 0, Some(9)),
+        ];
+        let g = run_phased_with_ps(&reads, true);
+        assert_eq!(g.support, [3, 3]);
+        assert_eq!((g.phase1, g.phase2), (12.0, 0.0));
+    }
+
+    #[test]
+    fn test_spans_multiple_phase_sets_only_counts_tagged_reads() {
         let call = |hp: Option<Phase>, ps: Option<i64>| Call {
             value: CallType::Span(0),
             hp_tag: hp,
             phase_set: ps,
         };
-        let calls = [
-            call(Some(Phase::Phase1), Some(9)),
+        let one = [
+            call(Some(Phase::Phase1), Some(5)),
             call(Some(Phase::Phase2), Some(5)),
-            call(None, Some(3)),
-            call(None, Some(3)),
         ];
-        assert_eq!(majority_phase_set(&calls), Some(5));
-        assert_eq!(majority_phase_set(&[call(Some(Phase::Phase1), None)]), None);
+        assert!(!spans_multiple_phase_sets(&one));
+        let untagged_other = [call(Some(Phase::Phase1), Some(5)), call(None, Some(3))];
+        assert!(!spans_multiple_phase_sets(&untagged_other));
+        let two = [
+            call(Some(Phase::Phase1), Some(5)),
+            call(Some(Phase::Phase2), Some(9)),
+        ];
+        assert!(spans_multiple_phase_sets(&two));
+        assert!(!spans_multiple_phase_sets(&[call(Some(Phase::Phase1), None)]));
     }
 
     #[test]

@@ -33,7 +33,8 @@ pub struct ReadFilters {
     /// A read only counts as spanning if its alignment covers this many bases beyond both ends of
     /// the locus; reads that do not are treated as clipped
     pub span_margin: Option<u32>,
-    /// Use HP tags only within the majority phase set (PS) at a locus
+    /// When HP-tagged reads at a locus come from more than one phase set (PS), ignore the HP
+    /// tags and split all reads by length, as for a locus without phased reads
     pub phase_set: bool,
 }
 

@@ -136,7 +136,7 @@ struct ReadFilterArgs {
     #[clap(long, hide = true)]
     span_margin: Option<u32>,
 
-    /// Use HP tags only within the majority PS at each locus
+    /// Split reads by length instead of HP tag at loci with reads from several PS
     #[clap(long, hide = true)]
     phase_set: bool,
 }
