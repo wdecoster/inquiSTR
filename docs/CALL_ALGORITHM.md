@@ -40,7 +40,7 @@ Reads are separated by the `HP` auxiliary tag (`HP=1` â†’ haplotype 1, `HP=2` â†
 
 On the first batch, inquiSTR scans up to 10 000 reads to confirm that HP tags are present; if none are found it warns that the data appear unphased and recommends `--unphased`.
 
-If reads with `HP=1` and `HP=2` are both present, each haplotype is genotyped independently. If only one phase has reads, or none of the reads at the locus is tagged (e.g. in runs of homozygosity or gaps between phase blocks, where the phaser has no heterozygous variants to work with), all reads are pooled and split by rank order as in unphased mode.
+If both `HP=1` and `HP=2` have at least `--support` reads, each haplotype is genotyped independently from its tagged reads. If either has fewer (which includes only one phase having reads), or none of the reads at the locus is tagged (e.g. in runs of homozygosity or gaps between phase blocks, where the phaser has no heterozygous variants to work with), all reads are pooled and split by rank order as in unphased mode.
 
 `HP` values are only comparable within one phase set (the `PS` tag): `HP=1` in one phase block need not be the same haplotype as `HP=1` in the next. When the HP-tagged reads at a locus carry more than one `PS` value, which happens near phase block boundaries, the tags are ignored and all reads are pooled and split by rank order as above. Reads without a `PS` tag do not trigger this, so data phased without phase sets are handled as before.
 

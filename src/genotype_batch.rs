@@ -417,7 +417,10 @@ fn process_target_from_read_info(
         phase2_calls.sort_unstable_by_key(|call| call.value());
         unphased_calls.sort_unstable_by_key(|call| call.value());
 
-        let is_phased = !phase1_calls.is_empty() && !phase2_calls.is_empty();
+        // Each haplotype needs enough tagged reads of its own; otherwise the untagged reads
+        // would go unused, so the locus is split by length with all reads instead (#77)
+        let min_tagged = genotype.support.max(1);
+        let is_phased = phase1_calls.len() >= min_tagged && phase2_calls.len() >= min_tagged;
 
         if is_phased {
             Ok((
@@ -440,10 +443,11 @@ fn process_target_from_read_info(
                 found_hp_tags,
             ))
         } else {
-            // Not both haplotypes are tagged here: either only one is, or none is, as in runs of
-            // homozygosity or gaps between phase blocks, where the phaser has no heterozygous
-            // variants to assign reads with. Split all reads by length rank instead, as in
-            // --unphased; whether the file is phased at all is checked up front.
+            // Not both haplotypes have enough tagged reads here: one or both have fewer than
+            // --support, or none is tagged, as in runs of homozygosity or gaps between phase
+            // blocks, where the phaser has no heterozygous variants to assign reads with. Split
+            // all reads by length rank instead, as in --unphased; whether the file is phased at
+            // all is checked up front.
             let mut all_calls = phase1_calls;
             all_calls.extend(phase2_calls);
             all_calls.extend(unphased_calls);
@@ -968,6 +972,17 @@ mod tests {
         let g = run_phased_with_ps(&reads);
         assert_eq!(g.support, [3, 3]);
         assert_eq!((g.phase1, g.phase2), (12.0, 0.0));
+    }
+
+    #[test]
+    fn test_untagged_reads_are_used_when_a_haplotype_lacks_support() {
+        // Issue #77: 2 reads on each haplotype (support 3) and 10 untagged reads
+        let mut reads = vec![(0, 1), (0, 1), (30, 2), (30, 2)];
+        reads.extend((0..5).map(|_| (0, 0)));
+        reads.extend((0..5).map(|_| (30, 0)));
+        let g = run_phased(&reads);
+        assert_eq!(g.support, [7, 7]);
+        assert_eq!((g.phase1, g.phase2), (0.0, 30.0));
     }
 
     #[test]
