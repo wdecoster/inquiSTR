@@ -49,6 +49,9 @@ pub struct Call {
     /// Identifies the read when it is split over several alignments (it carries an SA tag), so
     /// a locus counts it once; `None` otherwise
     molecule: Option<u64>,
+    /// Whether this is a supplementary alignment; a read only counts at a locus through its
+    /// primary alignment
+    supplementary: bool,
 }
 
 impl Call {
@@ -172,17 +175,30 @@ fn molecule_id(record: &rust_htslib::bam::Record) -> Option<u64> {
 /// Count each molecule once at a locus. A read split over several alignments (primary and
 /// supplementary) can have more than one overlapping the locus: at a long expansion typically
 /// the alignment ending in a soft clip that holds the expansion, and a short piece of the repeat
-/// aligned as if it were reference length. Keep the alignment with the largest length change,
-/// and a spanning one on a tie; the kept call inherits a haplotype tag from the others if it
-/// has none itself.
+/// aligned as if it were reference length.
+///
+/// A read counts only if its primary alignment overlaps the locus, so a supplementary piece
+/// whose read is aligned elsewhere is not counted as a read of its own. Of the read's
+/// alignments here, the one with the largest length change is kept (a spanning one on a tie),
+/// and it inherits a haplotype tag from the others if it has none itself.
 fn one_call_per_molecule(calls: &mut Vec<Call>) {
-    if calls.iter().all(|c| c.molecule.is_none()) {
+    if calls
+        .iter()
+        .all(|c| c.molecule.is_none() && !c.supplementary)
+    {
         return;
     }
+    let with_primary: std::collections::HashSet<u64> = calls
+        .iter()
+        .filter(|c| !c.supplementary)
+        .filter_map(|c| c.molecule)
+        .collect();
     let mut kept: HashMap<u64, usize> = HashMap::new();
     let mut drop = vec![false; calls.len()];
     for i in 0..calls.len() {
-        let Some(id) = calls[i].molecule else {
+        let Some(id) = calls[i].molecule.filter(|id| with_primary.contains(id)) else {
+            // A supplementary piece without its primary here (or without an SA tag to link it)
+            drop[i] = calls[i].supplementary;
             continue;
         };
         let Some(&k) = kept.get(&id) else {
@@ -319,9 +335,21 @@ fn calculate_str_call_for_region(
     });
 
     if clipped {
-        Call { value: CallType::Clip(call), hp_tag, phase_set, molecule: None }
+        Call {
+            value: CallType::Clip(call),
+            hp_tag,
+            phase_set,
+            molecule: None,
+            supplementary: false,
+        }
     } else {
-        Call { value: CallType::Span(call), hp_tag, phase_set, molecule: None }
+        Call {
+            value: CallType::Span(call),
+            hp_tag,
+            phase_set,
+            molecule: None,
+            supplementary: false,
+        }
     }
 }
 
@@ -606,6 +634,7 @@ pub fn process_batch_with_reader(
                             genotype.no_extend,
                         );
                         call.molecule = molecule;
+                        call.supplementary = record.is_supplementary();
 
                         calls_map
                             .entry((repeat.start, repeat.end))
@@ -755,6 +784,7 @@ pub fn process_batch_with_dedicated_reader(
                             genotype.no_extend,
                         );
                         call.molecule = molecule;
+                        call.supplementary = record.is_supplementary();
 
                         calls_map
                             .entry((repeat.start, repeat.end))
@@ -903,6 +933,7 @@ mod tests {
                 hp_tag: None,
                 phase_set: None,
                 molecule: None,
+                supplementary: false,
             })
             .collect();
         let mut batch_calls = HashMap::from([((100, 200), calls)]);
@@ -928,6 +959,7 @@ mod tests {
                 hp_tag: None,
                 phase_set: None,
                 molecule: None,
+                supplementary: false,
             })
             .collect();
         let mut batch_calls = HashMap::from([((100, 200), calls)]);
@@ -1004,6 +1036,7 @@ mod tests {
                 },
                 phase_set: ps,
                 molecule: None,
+                supplementary: false,
             })
             .collect();
         let mut batch_calls = HashMap::from([((100, 200), calls)]);
@@ -1064,18 +1097,26 @@ mod tests {
 
     #[test]
     fn test_split_read_keeps_the_alignment_holding_the_expansion() {
-        let call = |value, hp, molecule| Call { value, hp_tag: hp, phase_set: None, molecule };
+        let call = |value, hp, molecule, supplementary| Call {
+            value,
+            hp_tag: hp,
+            phase_set: None,
+            molecule,
+            supplementary,
+        };
         let mut calls = vec![
             // Read 1: primary ends in a 4 kb clip, a supplementary piece spans as reference length
-            call(CallType::Clip(4000), None, Some(1)),
-            call(CallType::Span(0), Some(Phase::Phase2), Some(1)),
+            call(CallType::Clip(4000), None, Some(1), false),
+            call(CallType::Span(0), Some(Phase::Phase2), Some(1), true),
             // Read 2: aligned in one piece
-            call(CallType::Span(0), None, None),
-            // Read 3: split, but only one alignment at this locus
-            call(CallType::Span(12), None, Some(3)),
+            call(CallType::Span(0), None, None, false),
+            // Read 3: split, but only its primary is at this locus
+            call(CallType::Span(12), None, Some(3), false),
             // Read 4: the supplementary comes first in the file
-            call(CallType::Span(3), None, Some(4)),
-            call(CallType::Clip(2500), None, Some(4)),
+            call(CallType::Span(3), None, Some(4), true),
+            call(CallType::Clip(2500), None, Some(4), false),
+            // Read 5: only a supplementary piece here, its primary is aligned elsewhere
+            call(CallType::Span(0), None, Some(5), true),
         ];
         one_call_per_molecule(&mut calls);
         let kept: Vec<(i64, Option<Phase>)> = calls.iter().map(|c| (c.value(), c.hp_tag)).collect();
@@ -1124,8 +1165,17 @@ mod tests {
 
     #[test]
     fn test_split_read_prefers_spanning_alignment_on_a_tie() {
-        let call = |value| Call { value, hp_tag: None, phase_set: None, molecule: Some(7) };
-        let mut calls = vec![call(CallType::Clip(30)), call(CallType::Span(30))];
+        let call = |value, supplementary| Call {
+            value,
+            hp_tag: None,
+            phase_set: None,
+            molecule: Some(7),
+            supplementary,
+        };
+        let mut calls = vec![
+            call(CallType::Clip(30), false),
+            call(CallType::Span(30), true),
+        ];
         one_call_per_molecule(&mut calls);
         assert_eq!(calls.len(), 1);
         assert!(matches!(calls[0].value, CallType::Span(30)));
@@ -1138,6 +1188,7 @@ mod tests {
             hp_tag: hp,
             phase_set: ps,
             molecule: None,
+            supplementary: false,
         };
         let one = [
             call(Some(Phase::Phase1), Some(5)),

@@ -16,7 +16,7 @@ Each batch is padded by 10 bp on both ends to ensure reads that overlap locus bo
 
 For each batch, all reads overlapping the batch region are retrieved from the BAM/CRAM file. Reads with MAPQ ≤ 10 are discarded immediately, and so are secondary alignments (alternative placements of a read counted elsewhere).
 
-A read split over several alignments (primary and supplementary) is counted once per locus. At a long expansion, one alignment often ends in a soft clip that holds the expansion while another aligns a short piece of the repeat as if it were reference length; counted separately, those pieces would form a spurious near-reference allele. When several alignments of one read overlap a locus, the one with the largest length change is kept (a spanning one on a tie), and it takes over a haplotype tag from the others if it has none.
+A read split over several alignments (primary and supplementary) is counted once per locus. At a long expansion, one alignment often ends in a soft clip that holds the expansion while another aligns a short piece of the repeat as if it were reference length; counted separately, those pieces would form a spurious near-reference allele. A read counts at a locus only if its primary alignment overlaps it, so a supplementary piece of a read aligned elsewhere is not counted as a read of its own. When several alignments of one read overlap a locus, the one with the largest length change is kept (a spanning one on a tie), and it takes over a haplotype tag from the others if it has none. Split reads are recognised from the alignment positions in their `SA` tags, not their names, which inquiSTR does not decode from CRAM files.
 
 ## Step 3: CIGAR-based length measurement
 
