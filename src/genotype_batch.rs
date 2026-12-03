@@ -616,7 +616,9 @@ pub fn process_batch_with_reader(
                 if record.is_secondary() {
                     continue;
                 }
-                let molecule = molecule_id(&record);
+                // Looked up only once the read produces a call, so reads that miss every locus
+                // skip the SA tag
+                let mut molecule: Option<Option<u64>> = None;
                 let read_start = record.reference_start() as u32;
                 let read_end = record.reference_end() as u32;
 
@@ -633,7 +635,7 @@ pub fn process_batch_with_reader(
                             &(repeat.start, repeat.end),
                             genotype.no_extend,
                         );
-                        call.molecule = molecule;
+                        call.molecule = *molecule.get_or_insert_with(|| molecule_id(&record));
                         call.supplementary = record.is_supplementary();
 
                         calls_map
@@ -766,7 +768,9 @@ pub fn process_batch_with_dedicated_reader(
                 if record.is_secondary() {
                     continue;
                 }
-                let molecule = molecule_id(&record);
+                // Looked up only once the read produces a call, so reads that miss every locus
+                // skip the SA tag
+                let mut molecule: Option<Option<u64>> = None;
                 let read_start = record.reference_start() as u32;
                 let read_end = record.reference_end() as u32;
 
@@ -783,7 +787,7 @@ pub fn process_batch_with_dedicated_reader(
                             &(repeat.start, repeat.end),
                             genotype.no_extend,
                         );
-                        call.molecule = molecule;
+                        call.molecule = *molecule.get_or_insert_with(|| molecule_id(&record));
                         call.supplementary = record.is_supplementary();
 
                         calls_map
