@@ -298,7 +298,6 @@ fn run_single_benchmark(
             no_extend: false,
             imbalance: None,
             haploid: None,
-            read_filters: Default::default(),
         },
         crate::call::ProcessingConfig { threads, batch_size_kb: batch_size, output_vcf: false },
         None, // sample_name

@@ -14,7 +14,7 @@ Each batch is padded by 10 bp on both ends to ensure reads that overlap locus bo
 
 ## Step 2: Read filtering
 
-For each batch, all reads overlapping the batch region are retrieved from the BAM/CRAM file. Reads with MAPQ ≤ 10 are discarded immediately.
+For each batch, all reads overlapping the batch region are retrieved from the BAM/CRAM file. Reads with MAPQ ≤ 10 are discarded immediately, and so are secondary and supplementary alignments: they repeat part of a read already counted through its primary alignment, and the short pieces they align at a long expansion would otherwise be counted as extra reads of near-reference length.
 
 ## Step 3: CIGAR-based length measurement
 

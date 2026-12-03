@@ -21,26 +21,6 @@ pub struct GenotypeConfig {
     pub no_extend: bool,
     pub imbalance: Option<f64>,
     pub haploid: Option<Vec<String>>,
-    pub read_filters: ReadFilters,
-}
-
-/// Experimental read-handling switches, off by default so the output is unchanged. They exist to
-/// benchmark each change on its own before choosing defaults, and will be removed then.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ReadFilters {
-    /// Skip secondary and supplementary alignments, so each molecule counts once
-    pub skip_supplementary: bool,
-}
-
-impl ReadFilters {
-    /// The `# read_filters=` metadata value, or `None` when every switch is off and the header
-    /// stays as it was
-    pub fn metadata(&self) -> Option<String> {
-        if *self == Self::default() {
-            return None;
-        }
-        Some(format!("skip_supplementary={}", self.skip_supplementary))
-    }
 }
 
 impl GenotypeConfig {
@@ -236,9 +216,6 @@ pub fn genotype_repeats(
                 .unwrap_or_else(|| "None".to_string())
         )
         .expect("Failed writing metadata.");
-        if let Some(filters) = genotype.read_filters.metadata() {
-            writeln!(handle, "# read_filters={filters}").expect("Failed writing metadata.");
-        }
         // Content fingerprints, so that downstream commands can tell whether two files describe
         // the same loci and the same reference build rather than trusting a name.
         provenance.write(handle).expect("Failed writing metadata.");
@@ -455,7 +432,6 @@ fn test_region() {
             no_extend: false,
             imbalance: None,
             haploid: None,
-            read_filters: Default::default(),
         },
         ProcessingConfig { threads: 4, batch_size_kb: 50, output_vcf: false },
         Some("sample".to_string()),
@@ -478,7 +454,7 @@ fn test_region_from_url() {
             preset: None,
             max_locus: None,
         },
-        GenotypeConfig { minlen: 5, support: 3, unphased: true, require_spanning: false, no_extend: false, imbalance: None, haploid: None, read_filters: Default::default() },
+        GenotypeConfig { minlen: 5, support: 3, unphased: true, require_spanning: false, no_extend: false, imbalance: None, haploid: None },
         ProcessingConfig { threads: 4, batch_size_kb: 50, output_vcf: false },
         Some("sample".to_string()),
         Some(String::from(
@@ -506,7 +482,6 @@ fn test_region_bed() {
             no_extend: false,
             imbalance: None,
             haploid: None,
-            read_filters: Default::default(),
         },
         ProcessingConfig { threads: 4, batch_size_kb: 50, output_vcf: false },
         Some("sample".to_string()),
@@ -533,7 +508,6 @@ fn test_unphased() {
             no_extend: false,
             imbalance: None,
             haploid: None,
-            read_filters: Default::default(),
         },
         ProcessingConfig { threads: 4, batch_size_kb: 50, output_vcf: false },
         Some("sample".to_string()),
@@ -577,7 +551,6 @@ fn test_phasing_validation_triggers() {
             no_extend: false,
             imbalance: None,
             haploid: None,
-            read_filters: Default::default(),
         },
         ProcessingConfig { threads: 1, batch_size_kb: 50, output_vcf: false },
         Some("sample".to_string()),
@@ -616,7 +589,6 @@ fn test_nan_genotype_for_unphased_loci() {
             no_extend: false,
             imbalance: None,
             haploid: None,
-            read_filters: Default::default(),
         },
         ProcessingConfig { threads: 1, batch_size_kb: 50, output_vcf: false },
         Some("test_sample".to_string()),

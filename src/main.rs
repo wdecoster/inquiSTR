@@ -125,20 +125,6 @@ struct BatchModeArgs {
     unmapped: bool,
 }
 
-/// Experimental read-handling switches for benchmarking; hidden from --help and temporary
-#[derive(Args, Debug, Clone, Default)]
-struct ReadFilterArgs {
-    /// Skip secondary and supplementary alignments
-    #[clap(long, hide = true)]
-    skip_supplementary: bool,
-}
-
-impl From<ReadFilterArgs> for call::ReadFilters {
-    fn from(a: ReadFilterArgs) -> Self {
-        call::ReadFilters { skip_supplementary: a.skip_supplementary }
-    }
-}
-
 /// STR genotyping mode arguments
 #[derive(Args, Debug)]
 #[group(id = "str_mode")]
@@ -192,9 +178,6 @@ struct BatchStrArgs {
     /// Comma-separated list of haploid chromosomes (e.g. chrX,chrY for a male sample); loci on these chromosomes are genotyped as single-allele, with H2 written as HAPLOID
     #[clap(long, value_parser)]
     haploid: Option<String>,
-
-    #[clap(flatten)]
-    read_filters: ReadFilterArgs,
 }
 
 /// Unmapped kmer mode arguments
@@ -335,9 +318,6 @@ enum Commands {
         /// Comma-separated list of haploid chromosomes (e.g. chrX,chrY for a male sample); loci on these chromosomes are genotyped as single-allele, with H2 written as HAPLOID
         #[clap(long, value_parser)]
         haploid: Option<String>,
-
-        #[clap(flatten)]
-        read_filters: ReadFilterArgs,
     },
     /// Process multiple samples in batch and combine results
     #[clap(arg_required_else_help = true)]
@@ -894,7 +874,6 @@ fn main() {
             vcf,
             imbalance,
             haploid,
-            read_filters,
         } => {
             if let Err(e) = call::genotype_repeats(
                 bam,
@@ -907,7 +886,6 @@ fn main() {
                     no_extend: noextend,
                     imbalance,
                     haploid: haploid.map(|s| s.split(',').map(|c| c.trim().to_string()).collect()),
-                    read_filters: read_filters.into(),
                 },
                 call::ProcessingConfig { threads, batch_size_kb: batch_size, output_vcf: vcf },
                 sample_name,
@@ -968,7 +946,6 @@ fn main() {
                         haploid: str_args
                             .haploid
                             .map(|s| s.split(',').map(|c| c.trim().to_string()).collect()),
-                        read_filters: str_args.read_filters.clone().into(),
                     },
                     processing_config: call::ProcessingConfig {
                         threads: common.threads,

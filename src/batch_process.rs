@@ -352,9 +352,6 @@ fn process_sample(
                 .unwrap_or_else(|| "None".to_string())
         )
         .unwrap();
-        if let Some(filters) = genotype_config.read_filters.metadata() {
-            writeln!(writer, "# read_filters={filters}").unwrap();
-        }
         // Same content fingerprints `call` records, so a batch-produced file is checkable
         // against files from any other path.
         provenance.write(&mut writer).unwrap();

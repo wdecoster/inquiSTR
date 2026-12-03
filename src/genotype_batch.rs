@@ -511,9 +511,9 @@ pub fn process_batch_with_reader(
                 if record.mapq() <= 10 {
                     continue;
                 }
-                if genotype.read_filters.skip_supplementary
-                    && (record.is_secondary() || record.is_supplementary())
-                {
+                // One molecule, one vote: secondary and supplementary alignments repeat part of
+                // a read already counted through its primary alignment
+                if record.is_secondary() || record.is_supplementary() {
                     continue;
                 }
                 let read_start = record.reference_start() as u32;
@@ -655,9 +655,9 @@ pub fn process_batch_with_dedicated_reader(
                 if record.mapq() <= 10 {
                     continue;
                 }
-                if genotype.read_filters.skip_supplementary
-                    && (record.is_secondary() || record.is_supplementary())
-                {
+                // One molecule, one vote: secondary and supplementary alignments repeat part of
+                // a read already counted through its primary alignment
+                if record.is_secondary() || record.is_supplementary() {
                     continue;
                 }
                 let read_start = record.reference_start() as u32;
@@ -809,7 +809,6 @@ mod tests {
             no_extend: false,
             imbalance: None,
             haploid: None,
-            read_filters: Default::default(),
         }
     }
 
