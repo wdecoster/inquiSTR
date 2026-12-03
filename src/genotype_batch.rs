@@ -46,8 +46,8 @@ pub struct Call {
     hp_tag: Option<Phase>,
     /// Phase set (PS tag) of an HP-tagged read; HP values only compare within one phase set
     phase_set: Option<i64>,
-    /// Identifies the read (a hash of its name) when it is split over several alignments
-    /// (supplementary, or carrying an SA tag), so a locus counts it once; `None` otherwise
+    /// Identifies the read when it is split over several alignments (it carries an SA tag), so
+    /// a locus counts it once; `None` otherwise
     molecule: Option<u64>,
 }
 
@@ -143,14 +143,29 @@ fn from_record_with_target(
 }
 
 /// An identifier for a read that is split over several alignments, so its alignments at one
-/// locus can be recognised as one molecule; `None` for reads aligned in one piece
+/// locus can be recognised as one molecule; `None` for reads aligned in one piece.
+///
+/// Every alignment of a split read lists the read's other alignments in its SA tag, so the set
+/// of (position, strand) of the alignment itself plus its SA entries is the same from each piece
+/// and identifies the read. Unlike the read name, it does not depend on names being kept, which
+/// some CRAM settings drop or replace.
 fn molecule_id(record: &rust_htslib::bam::Record) -> Option<u64> {
     use std::hash::{Hash, Hasher};
-    if !record.is_supplementary() && record.aux(b"SA").is_err() {
+    let Ok(rust_htslib::bam::record::Aux::String(sa)) = record.aux(b"SA") else {
         return None;
+    };
+    // SA entries: rname,pos,strand,CIGAR,mapQ,NM; with 1-based positions
+    let mut pieces = vec![(record.pos() + 1, record.is_reverse())];
+    for entry in sa.split(';').filter(|e| !e.is_empty()) {
+        let mut fields = entry.split(',');
+        let (_, Some(pos), Some(strand)) = (fields.next(), fields.next(), fields.next()) else {
+            return None;
+        };
+        pieces.push((pos.parse().ok()?, strand == "-"));
     }
+    pieces.sort_unstable();
     let mut hasher = std::hash::DefaultHasher::new();
-    record.qname().hash(&mut hasher);
+    pieces.hash(&mut hasher);
     Some(hasher.finish())
 }
 
@@ -1073,6 +1088,38 @@ mod tests {
                 (2500, None)
             ]
         );
+    }
+
+    /// An alignment at `pos` (0-based) carrying `sa` as its SA tag, named `name`
+    fn aligned(name: &[u8], pos: i64, reverse: bool, sa: Option<&str>) -> rust_htslib::bam::Record {
+        use rust_htslib::bam::record::{Aux, Cigar, CigarString};
+        let mut r = rust_htslib::bam::Record::new();
+        r.set(name, Some(&CigarString(vec![Cigar::Match(4)])), b"ACGT", &[30; 4]);
+        r.set_pos(pos);
+        if reverse {
+            r.set_reverse();
+        }
+        if let Some(sa) = sa {
+            r.push_aux(b"SA", Aux::String(sa)).unwrap();
+        }
+        r
+    }
+
+    #[test]
+    fn test_molecule_id_comes_from_the_alignments_not_the_name() {
+        // Pieces of one read at 1-based 1000 (+) and 5000 (-), each listing the other
+        let primary = aligned(b"", 999, false, Some("chr9,5000,-,100S4M,60,0;"));
+        let supplementary = aligned(b"", 4999, true, Some("chr9,1000,+,4M100S,60,0;"));
+        assert!(molecule_id(&primary).is_some());
+        assert_eq!(molecule_id(&primary), molecule_id(&supplementary));
+
+        // Another split read with the same (here: empty) name, as CRAM gives without QNAME
+        // decoding, is a different molecule
+        let other = aligned(b"", 999, false, Some("chr9,7000,+,100S4M,60,0;"));
+        assert_ne!(molecule_id(&primary), molecule_id(&other));
+
+        // A read aligned in one piece has no molecule id
+        assert_eq!(molecule_id(&aligned(b"r1", 999, false, None)), None);
     }
 
     #[test]
