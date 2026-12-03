@@ -14,7 +14,9 @@ Each batch is padded by 10 bp on both ends to ensure reads that overlap locus bo
 
 ## Step 2: Read filtering
 
-For each batch, all reads overlapping the batch region are retrieved from the BAM/CRAM file. Reads with MAPQ ≤ 10 are discarded immediately, and so are secondary and supplementary alignments: they repeat part of a read already counted through its primary alignment, and the short pieces they align at a long expansion would otherwise be counted as extra reads of near-reference length.
+For each batch, all reads overlapping the batch region are retrieved from the BAM/CRAM file. Reads with MAPQ ≤ 10 are discarded immediately, and so are secondary alignments (alternative placements of a read counted elsewhere).
+
+A read split over several alignments (primary and supplementary) is counted once per locus. At a long expansion, one alignment often ends in a soft clip that holds the expansion while another aligns a short piece of the repeat as if it were reference length; counted separately, those pieces would form a spurious near-reference allele. When several alignments of one read overlap a locus, the one with the largest length change is kept (a spanning one on a tie), and it takes over a haplotype tag from the others if it has none.
 
 ## Step 3: CIGAR-based length measurement
 

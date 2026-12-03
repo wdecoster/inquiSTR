@@ -46,6 +46,9 @@ pub struct Call {
     hp_tag: Option<Phase>,
     /// Phase set (PS tag) of an HP-tagged read; HP values only compare within one phase set
     phase_set: Option<i64>,
+    /// Identifies the read (a hash of its name) when it is split over several alignments
+    /// (supplementary, or carrying an SA tag), so a locus counts it once; `None` otherwise
+    molecule: Option<u64>,
 }
 
 impl Call {
@@ -137,6 +140,61 @@ fn from_record_with_target(
         (target_start.saturating_sub(10), target_end + 10)
     };
     calculate_str_call_for_region(record, minlen, analysis_start, analysis_end)
+}
+
+/// An identifier for a read that is split over several alignments, so its alignments at one
+/// locus can be recognised as one molecule; `None` for reads aligned in one piece
+fn molecule_id(record: &rust_htslib::bam::Record) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    if !record.is_supplementary() && record.aux(b"SA").is_err() {
+        return None;
+    }
+    let mut hasher = std::hash::DefaultHasher::new();
+    record.qname().hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+/// Count each molecule once at a locus. A read split over several alignments (primary and
+/// supplementary) can have more than one overlapping the locus: at a long expansion typically
+/// the alignment ending in a soft clip that holds the expansion, and a short piece of the repeat
+/// aligned as if it were reference length. Keep the alignment with the largest length change,
+/// and a spanning one on a tie; the kept call inherits a haplotype tag from the others if it
+/// has none itself.
+fn one_call_per_molecule(calls: &mut Vec<Call>) {
+    if calls.iter().all(|c| c.molecule.is_none()) {
+        return;
+    }
+    let mut kept: HashMap<u64, usize> = HashMap::new();
+    let mut drop = vec![false; calls.len()];
+    for i in 0..calls.len() {
+        let Some(id) = calls[i].molecule else {
+            continue;
+        };
+        let Some(&k) = kept.get(&id) else {
+            kept.insert(id, i);
+            continue;
+        };
+        let better = |a: &Call, b: &Call| {
+            (a.value().abs(), matches!(a.value, CallType::Span(_)))
+                > (b.value().abs(), matches!(b.value, CallType::Span(_)))
+        };
+        let (winner, loser) = if better(&calls[i], &calls[k]) {
+            (i, k)
+        } else {
+            (k, i)
+        };
+        if calls[winner].hp_tag.is_none() && calls[loser].hp_tag.is_some() {
+            calls[winner].hp_tag = calls[loser].hp_tag;
+            calls[winner].phase_set = calls[loser].phase_set;
+        }
+        drop[loser] = true;
+        kept.insert(id, winner);
+    }
+    let mut i = 0;
+    calls.retain(|_| {
+        i += 1;
+        !drop[i - 1]
+    });
 }
 
 /// Whether the HP-tagged reads at a locus come from more than one phase set (PS). HP=1 in one
@@ -246,9 +304,9 @@ fn calculate_str_call_for_region(
     });
 
     if clipped {
-        Call { value: CallType::Clip(call), hp_tag, phase_set }
+        Call { value: CallType::Clip(call), hp_tag, phase_set, molecule: None }
     } else {
-        Call { value: CallType::Span(call), hp_tag, phase_set }
+        Call { value: CallType::Span(call), hp_tag, phase_set, molecule: None }
     }
 }
 
@@ -511,11 +569,11 @@ pub fn process_batch_with_reader(
                 if record.mapq() <= 10 {
                     continue;
                 }
-                // One molecule, one vote: secondary and supplementary alignments repeat part of
-                // a read already counted through its primary alignment
-                if record.is_secondary() || record.is_supplementary() {
+                // Secondary alignments are alternative placements of a read counted elsewhere
+                if record.is_secondary() {
                     continue;
                 }
+                let molecule = molecule_id(&record);
                 let read_start = record.reference_start() as u32;
                 let read_end = record.reference_end() as u32;
 
@@ -526,12 +584,13 @@ pub fn process_batch_with_reader(
                         break;
                     }
                     if read_start < repeat.end && read_end > repeat.start {
-                        let call = from_record_with_target(
+                        let mut call = from_record_with_target(
                             &record,
                             genotype.minlen,
                             &(repeat.start, repeat.end),
                             genotype.no_extend,
                         );
+                        call.molecule = molecule;
 
                         calls_map
                             .entry((repeat.start, repeat.end))
@@ -569,6 +628,10 @@ pub fn process_batch_with_reader(
                 }
             }
         }
+    }
+
+    for calls in calls_map.values_mut() {
+        one_call_per_molecule(calls);
     }
 
     // Process each target in the batch using the lightweight read info
@@ -655,11 +718,11 @@ pub fn process_batch_with_dedicated_reader(
                 if record.mapq() <= 10 {
                     continue;
                 }
-                // One molecule, one vote: secondary and supplementary alignments repeat part of
-                // a read already counted through its primary alignment
-                if record.is_secondary() || record.is_supplementary() {
+                // Secondary alignments are alternative placements of a read counted elsewhere
+                if record.is_secondary() {
                     continue;
                 }
+                let molecule = molecule_id(&record);
                 let read_start = record.reference_start() as u32;
                 let read_end = record.reference_end() as u32;
 
@@ -670,12 +733,13 @@ pub fn process_batch_with_dedicated_reader(
                         break;
                     }
                     if read_start < repeat.end && read_end > repeat.start {
-                        let call = from_record_with_target(
+                        let mut call = from_record_with_target(
                             &record,
                             genotype.minlen,
                             &(repeat.start, repeat.end),
                             genotype.no_extend,
                         );
+                        call.molecule = molecule;
 
                         calls_map
                             .entry((repeat.start, repeat.end))
@@ -713,6 +777,10 @@ pub fn process_batch_with_dedicated_reader(
                 }
             }
         }
+    }
+
+    for calls in calls_map.values_mut() {
+        one_call_per_molecule(calls);
     }
 
     // Process each target in the batch using the lightweight read info
@@ -815,7 +883,12 @@ mod tests {
     fn run(n_reads: usize, support: usize) -> Result<(Genotype, bool), String> {
         let repeat = RepeatInterval { chrom_id: 0, start: 100, end: 200, info: "".into() };
         let calls = (0..n_reads)
-            .map(|i| Call { value: CallType::Span(i as i64 * 10), hp_tag: None, phase_set: None })
+            .map(|i| Call {
+                value: CallType::Span(i as i64 * 10),
+                hp_tag: None,
+                phase_set: None,
+                molecule: None,
+            })
             .collect();
         let mut batch_calls = HashMap::from([((100, 200), calls)]);
         process_target_from_read_info(&mut batch_calls, &repeat, &unphased_config(support), "chr1")
@@ -835,7 +908,12 @@ mod tests {
         let chrom_id = mapper.get_or_insert("chrX");
         let repeat = RepeatInterval { chrom_id, start: 100, end: 200, info: ".".into() };
         let calls = (0..4)
-            .map(|i| Call { value: CallType::Span(10 + i), hp_tag: None, phase_set: None })
+            .map(|i| Call {
+                value: CallType::Span(10 + i),
+                hp_tag: None,
+                phase_set: None,
+                molecule: None,
+            })
             .collect();
         let mut batch_calls = HashMap::from([((100, 200), calls)]);
         let config = GenotypeConfig { haploid: Some(vec!["chrX".into()]), ..unphased_config(3) };
@@ -910,6 +988,7 @@ mod tests {
                     _ => None,
                 },
                 phase_set: ps,
+                molecule: None,
             })
             .collect();
         let mut batch_calls = HashMap::from([((100, 200), calls)]);
@@ -969,11 +1048,49 @@ mod tests {
     }
 
     #[test]
+    fn test_split_read_keeps_the_alignment_holding_the_expansion() {
+        let call = |value, hp, molecule| Call { value, hp_tag: hp, phase_set: None, molecule };
+        let mut calls = vec![
+            // Read 1: primary ends in a 4 kb clip, a supplementary piece spans as reference length
+            call(CallType::Clip(4000), None, Some(1)),
+            call(CallType::Span(0), Some(Phase::Phase2), Some(1)),
+            // Read 2: aligned in one piece
+            call(CallType::Span(0), None, None),
+            // Read 3: split, but only one alignment at this locus
+            call(CallType::Span(12), None, Some(3)),
+            // Read 4: the supplementary comes first in the file
+            call(CallType::Span(3), None, Some(4)),
+            call(CallType::Clip(2500), None, Some(4)),
+        ];
+        one_call_per_molecule(&mut calls);
+        let kept: Vec<(i64, Option<Phase>)> = calls.iter().map(|c| (c.value(), c.hp_tag)).collect();
+        assert_eq!(
+            kept,
+            vec![
+                (4000, Some(Phase::Phase2)),
+                (0, None),
+                (12, None),
+                (2500, None)
+            ]
+        );
+    }
+
+    #[test]
+    fn test_split_read_prefers_spanning_alignment_on_a_tie() {
+        let call = |value| Call { value, hp_tag: None, phase_set: None, molecule: Some(7) };
+        let mut calls = vec![call(CallType::Clip(30)), call(CallType::Span(30))];
+        one_call_per_molecule(&mut calls);
+        assert_eq!(calls.len(), 1);
+        assert!(matches!(calls[0].value, CallType::Span(30)));
+    }
+
+    #[test]
     fn test_spans_multiple_phase_sets_only_counts_tagged_reads() {
         let call = |hp: Option<Phase>, ps: Option<i64>| Call {
             value: CallType::Span(0),
             hp_tag: hp,
             phase_set: ps,
+            molecule: None,
         };
         let one = [
             call(Some(Phase::Phase1), Some(5)),

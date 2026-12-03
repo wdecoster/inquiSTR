@@ -1,13 +1,13 @@
-//! Secondary and supplementary alignments are not counted as reads. In the test BAM, three of
-//! the fourteen alignments at the chr7 locus are such pieces of reads already counted through
-//! their primary alignment; counted as reads, they made up a spurious near-reference allele.
+//! A read split over several alignments counts once per locus. In the test BAM, three of the
+//! fourteen alignments at the chr7 locus are extra alignments of reads that also have one there;
+//! counted as separate reads, their near-reference pieces made up a spurious short allele.
 
 use std::process::Command;
 
 const BIN: &str = env!("CARGO_BIN_EXE_inquiSTR");
 
 #[test]
-fn test_supplementary_alignments_do_not_form_an_allele() {
+fn test_split_reads_count_once_per_locus() {
     let output = Command::new(BIN)
         .args([
             "call",
