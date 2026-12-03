@@ -123,36 +123,20 @@ pub fn median_str_length(array: &[&Call], support: usize, require_spanning: bool
 
 fn from_record_with_target(
     record: &rust_htslib::bam::Record,
-    (read_start, read_end): (u32, u32),
+    minlen: u32,
     target_interval: &(u32, u32), // (start, end)
-    genotype: &crate::call::GenotypeConfig,
+    no_extend: bool,
 ) -> Call {
     // Pre-compute STR calls for all overlapping targets
     let &(target_start, target_end) = target_interval;
 
     // Calculate STR call using the original coordinates, optionally with 10bp analysis padding
-    let (analysis_start, analysis_end) = if genotype.no_extend {
+    let (analysis_start, analysis_end) = if no_extend {
         (target_start, target_end)
     } else {
         (target_start.saturating_sub(10), target_end + 10)
     };
-    let mut call =
-        calculate_str_call_for_region(record, genotype.minlen, analysis_start, analysis_end);
-
-    // A read whose alignment ends inside the locus (or too close to it) did not measure the
-    // whole repeat, so it cannot be a spanning read even without a clip there
-    if let Some(margin) = genotype.read_filters.span_margin
-        && let CallType::Span(v) = call.value
-        && !covers_locus((read_start, read_end), (target_start, target_end), margin)
-    {
-        call.value = CallType::Clip(v);
-    }
-    call
-}
-
-/// Whether an alignment reaches at least `margin` bases beyond both ends of the locus
-fn covers_locus((read_start, read_end): (u32, u32), (start, end): (u32, u32), margin: u32) -> bool {
-    read_start.saturating_add(margin) <= start && read_end >= end.saturating_add(margin)
+    calculate_str_call_for_region(record, minlen, analysis_start, analysis_end)
 }
 
 /// Whether the HP-tagged reads at a locus come from more than one phase set (PS). HP=1 in one
@@ -544,9 +528,9 @@ pub fn process_batch_with_reader(
                     if read_start < repeat.end && read_end > repeat.start {
                         let call = from_record_with_target(
                             &record,
-                            (read_start, read_end),
+                            genotype.minlen,
                             &(repeat.start, repeat.end),
-                            genotype,
+                            genotype.no_extend,
                         );
 
                         calls_map
@@ -688,9 +672,9 @@ pub fn process_batch_with_dedicated_reader(
                     if read_start < repeat.end && read_end > repeat.start {
                         let call = from_record_with_target(
                             &record,
-                            (read_start, read_end),
+                            genotype.minlen,
                             &(repeat.start, repeat.end),
-                            genotype,
+                            genotype.no_extend,
                         );
 
                         calls_map
@@ -1005,15 +989,6 @@ mod tests {
         ];
         assert!(spans_multiple_phase_sets(&two));
         assert!(!spans_multiple_phase_sets(&[call(Some(Phase::Phase1), None)]));
-    }
-
-    #[test]
-    fn test_covers_locus_requires_margin_on_both_sides() {
-        assert!(covers_locus((80, 220), (100, 200), 20));
-        assert!(!covers_locus((81, 220), (100, 200), 20), "short of the left margin");
-        assert!(!covers_locus((80, 219), (100, 200), 20), "short of the right margin");
-        assert!(!covers_locus((150, 400), (100, 200), 0), "starts inside the locus");
-        assert!(covers_locus((100, 200), (100, 200), 0));
     }
 
     #[test]

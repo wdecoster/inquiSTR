@@ -30,9 +30,6 @@ pub struct GenotypeConfig {
 pub struct ReadFilters {
     /// Skip secondary and supplementary alignments, so each molecule counts once
     pub skip_supplementary: bool,
-    /// A read only counts as spanning if its alignment covers this many bases beyond both ends of
-    /// the locus; reads that do not are treated as clipped
-    pub span_margin: Option<u32>,
 }
 
 impl ReadFilters {
@@ -42,12 +39,7 @@ impl ReadFilters {
         if *self == Self::default() {
             return None;
         }
-        Some(format!(
-            "skip_supplementary={},span_margin={}",
-            self.skip_supplementary,
-            self.span_margin
-                .map_or("off".to_string(), |m| m.to_string()),
-        ))
+        Some(format!("skip_supplementary={}", self.skip_supplementary))
     }
 }
 

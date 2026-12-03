@@ -131,15 +131,11 @@ struct ReadFilterArgs {
     /// Skip secondary and supplementary alignments
     #[clap(long, hide = true)]
     skip_supplementary: bool,
-
-    /// Count a read as spanning only if it aligns this many bp beyond both locus ends
-    #[clap(long, hide = true)]
-    span_margin: Option<u32>,
 }
 
 impl From<ReadFilterArgs> for call::ReadFilters {
     fn from(a: ReadFilterArgs) -> Self {
-        call::ReadFilters { skip_supplementary: a.skip_supplementary, span_margin: a.span_margin }
+        call::ReadFilters { skip_supplementary: a.skip_supplementary }
     }
 }
 
