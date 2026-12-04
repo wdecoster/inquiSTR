@@ -144,7 +144,7 @@ pub fn write_vcf_to_stdout(
     .expect("Failed writing VCF header");
     writeln!(
         writer,
-        "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Number of reads overlapping the locus\">"
+        "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Number of reads counted at the locus (MAPQ above 10, a split read once)\">"
     )
     .expect("Failed writing VCF header");
 

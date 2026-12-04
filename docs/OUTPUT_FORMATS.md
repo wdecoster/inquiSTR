@@ -90,6 +90,6 @@ The first four columns are the same as in the individual call file. Each subsequ
 | `RB` | Allele lengths relative to the reference (bp); the `H1` and `H2` values, rounded |
 | `FRB` | Full allele lengths (bp): `RB` plus the reference interval length |
 | `SUPPORT` | Reads assigned to each haplotype |
-| `DP` | Reads overlapping the locus |
+| `DP` | Reads counted at the locus: MAPQ above 10, secondary alignments excluded, a split read once |
 
 `RB`, `FRB` and `SUPPORT` always have two values; at a haploid locus the second is `.` (or `0` for `SUPPORT`), for example `GT:RB:FRB:SUPPORT:DP` = `1:104,.:166,.:10,0:10`.

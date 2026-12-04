@@ -14,7 +14,9 @@ Each batch is padded by 10 bp on both ends to ensure reads that overlap locus bo
 
 ## Step 2: Read filtering
 
-For each batch, all reads overlapping the batch region are retrieved from the BAM/CRAM file. Reads with MAPQ ≤ 10 are discarded immediately.
+For each batch, all reads overlapping the batch region are retrieved from the BAM/CRAM file. Reads with MAPQ ≤ 10 are discarded immediately, and so are secondary alignments (alternative placements of a read counted elsewhere). A split read whose primary alignment has MAPQ ≤ 10 is dropped with all its pieces (see below).
+
+A read split over several alignments (primary and supplementary) is counted once per locus. At a long expansion, one alignment often ends in a soft clip that holds the expansion while another aligns a short piece of the repeat as if it were reference length; counted separately, those pieces would form a spurious near-reference allele. A read counts at a locus only if its primary alignment overlaps it, so a supplementary piece of a read aligned elsewhere is not counted as a read of its own. When several alignments of one read overlap a locus, the one with the largest length change is kept (a spanning one on a tie), and it takes over a haplotype tag from the others if it has none. Split reads are recognised from the alignment positions in their `SA` tags, not their names, which inquiSTR does not decode from CRAM files.
 
 ## Step 3: CIGAR-based length measurement
 
@@ -40,7 +42,9 @@ Reads are separated by the `HP` auxiliary tag (`HP=1` → haplotype 1, `HP=2` �
 
 On the first batch, inquiSTR scans up to 10 000 reads to confirm that HP tags are present; if none are found it warns that the data appear unphased and recommends `--unphased`.
 
-If reads with `HP=1` and `HP=2` are both present, each haplotype is genotyped independently. If only one phase has reads, or none of the reads at the locus is tagged (e.g. in runs of homozygosity or gaps between phase blocks, where the phaser has no heterozygous variants to work with), all reads are pooled and split by rank order as in unphased mode.
+If both `HP=1` and `HP=2` have at least `--support` reads, each haplotype is genotyped independently from its tagged reads. If either has fewer (which includes only one phase having reads), or none of the reads at the locus is tagged (e.g. in runs of homozygosity or gaps between phase blocks, where the phaser has no heterozygous variants to work with), all reads are pooled and split by rank order as in unphased mode.
+
+`HP` values are only comparable within one phase set (the `PS` tag): `HP=1` in one phase block need not be the same haplotype as `HP=1` in the next. When the HP-tagged reads at a locus carry more than one `PS` value, which happens near phase block boundaries, the tags are ignored and all reads are pooled and split by rank order as above. Reads without a `PS` tag do not trigger this, so data phased without phase sets are handled as before.
 
 ### Unphased mode (`--unphased`)
 
@@ -62,4 +66,4 @@ The output values are in base pairs relative to the reference. A value of `0` me
 
 Results are sorted by chromosomal position and written to stdout. See [Output File Formats](OUTPUT_FORMATS.md) for the column specification.
 
-With `--vcf`, the TSV intermediate is converted to a VCF file instead (see [docs/FILE_TYPE_METADATA.md](FILE_TYPE_METADATA.md) for metadata details). Its FORMAT fields are `GT`, `RB` (length relative to reference per allele), `FRB` (full allele length), `SUPPORT` (reads assigned to each haplotype) and `DP` (reads overlapping the locus). An uncallable allele is written as `.` (a no-call is `./.`); loci with too few reads overall have `SUPPORT=0,0` but still report their `DP`.
+With `--vcf`, the TSV intermediate is converted to a VCF file instead (see [docs/FILE_TYPE_METADATA.md](FILE_TYPE_METADATA.md) for metadata details). Its FORMAT fields are `GT`, `RB` (length relative to reference per allele), `FRB` (full allele length), `SUPPORT` (reads assigned to each haplotype) and `DP` (reads counted at the locus: MAPQ above 10, secondary alignments excluded, a split read once). An uncallable allele is written as `.` (a no-call is `./.`); loci with too few reads overall have `SUPPORT=0,0` but still report their `DP`.
