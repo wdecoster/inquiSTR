@@ -147,7 +147,7 @@ struct BatchStrArgs {
     #[clap(short, long, value_parser, default_value_t = DEFAULT_MINLEN)]
     minlen: u32,
 
-    /// Minimal number of supporting reads
+    /// Minimal number of supporting reads (phased: tagged reads per haplotype)
     #[clap(short, long, value_parser, default_value_t = 3)]
     support: usize,
 
@@ -271,7 +271,7 @@ enum Commands {
         #[clap(short, long, value_parser, default_value_t = DEFAULT_MINLEN)]
         minlen: u32,
 
-        /// minimal number of supporting reads
+        /// minimal number of supporting reads (phased: tagged reads per haplotype)
         #[clap(short, long, value_parser, default_value_t = 3)]
         support: usize,
 

@@ -149,27 +149,94 @@ fn from_record_with_target(
 /// locus can be recognised as one molecule; `None` for reads aligned in one piece.
 ///
 /// Every alignment of a split read lists the read's other alignments in its SA tag, so the set
-/// of (position, strand) of the alignment itself plus its SA entries is the same from each piece
-/// and identifies the read. Unlike the read name, it does not depend on names being kept, which
-/// some CRAM settings drop or replace.
-fn molecule_id(record: &rust_htslib::bam::Record) -> Option<u64> {
+/// of pieces (the alignment itself plus its SA entries) is the same from each piece and
+/// identifies the read. Each piece is described by its chromosome, position, strand, leading
+/// clip and reference span, which every piece reports the same way whether the clips are soft
+/// or hard, so reads that start and split at the same positions (as in targeted sequencing)
+/// still differ by where in the read they split. Unlike the read name, this does not depend on
+/// names being decoded, which inquiSTR skips for CRAM files.
+///
+/// `chromosome` is the name of the record's own chromosome, as the SA tag would write it.
+fn molecule_id(record: &rust_htslib::bam::Record, chromosome: &str) -> Option<u64> {
     use std::hash::{Hash, Hasher};
     let Ok(rust_htslib::bam::record::Aux::String(sa)) = record.aux(b"SA") else {
         return None;
     };
+    let own_ops = record
+        .cigar()
+        .iter()
+        .map(|op| (op.char(), op.len()))
+        .collect::<Vec<_>>();
+    let (clip, span) = clip_and_span(own_ops.into_iter());
+    let mut pieces = vec![(chromosome, record.pos() + 1, record.is_reverse(), clip, span)];
     // SA entries: rname,pos,strand,CIGAR,mapQ,NM; with 1-based positions
-    let mut pieces = vec![(record.pos() + 1, record.is_reverse())];
     for entry in sa.split(';').filter(|e| !e.is_empty()) {
         let mut fields = entry.split(',');
-        let (_, Some(pos), Some(strand)) = (fields.next(), fields.next(), fields.next()) else {
+        let (Some(rname), Some(pos), Some(strand), Some(cigar)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
             return None;
         };
-        pieces.push((pos.parse().ok()?, strand == "-"));
+        let (clip, span) = clip_and_span(parse_cigar(cigar)?.into_iter());
+        pieces.push((rname, pos.parse().ok()?, strand == "-", clip, span));
     }
     pieces.sort_unstable();
     let mut hasher = std::hash::DefaultHasher::new();
     pieces.hash(&mut hasher);
     Some(hasher.finish())
+}
+
+/// The (operation, length) pairs of a CIGAR string such as `100S4M2D`, or `None` if malformed
+fn parse_cigar(cigar: &str) -> Option<Vec<(char, u32)>> {
+    let mut ops = Vec::new();
+    let mut len: u32 = 0;
+    for c in cigar.chars() {
+        if let Some(d) = c.to_digit(10) {
+            len = len.checked_mul(10)?.checked_add(d)?;
+        } else {
+            ops.push((c, len));
+            len = 0;
+        }
+    }
+    Some(ops)
+}
+
+/// The leading clip (soft and hard alike) and reference span of an alignment's CIGAR
+fn clip_and_span(ops: impl Iterator<Item = (char, u32)>) -> (u32, u32) {
+    let (mut clip, mut span, mut leading) = (0, 0, true);
+    for (op, len) in ops {
+        match op {
+            'S' | 'H' if leading => clip += len,
+            'M' | 'D' | 'N' | '=' | 'X' => {
+                leading = false;
+                span += len;
+            }
+            _ => leading = false,
+        }
+    }
+    (clip, span)
+}
+
+/// The haplotype (HP) and, for HP-tagged reads, phase set (PS) tags of a read
+fn phase_tags(record: &rust_htslib::bam::Record) -> (Option<Phase>, Option<i64>) {
+    let hp_tag = record.aux(b"HP").ok().and_then(|aux| match aux {
+        rust_htslib::bam::record::Aux::U8(val) => Some(Phase::from_u8(val)?),
+        rust_htslib::bam::record::Aux::I32(val) if (0..=255).contains(&val) => {
+            Some(Phase::from_u8(val as u8)?)
+        }
+        _ => None,
+    });
+    // The phase set only matters for reads with an HP tag, so untagged reads skip the lookup
+    let phase_set = hp_tag.and_then(|_| match record.aux(b"PS").ok()? {
+        rust_htslib::bam::record::Aux::I8(v) => Some(i64::from(v)),
+        rust_htslib::bam::record::Aux::U8(v) => Some(i64::from(v)),
+        rust_htslib::bam::record::Aux::I16(v) => Some(i64::from(v)),
+        rust_htslib::bam::record::Aux::U16(v) => Some(i64::from(v)),
+        rust_htslib::bam::record::Aux::I32(v) => Some(i64::from(v)),
+        rust_htslib::bam::record::Aux::U32(v) => Some(i64::from(v)),
+        _ => None,
+    });
+    (hp_tag, phase_set)
 }
 
 /// Count each molecule once at a locus. A read split over several alignments (primary and
@@ -315,24 +382,8 @@ fn calculate_str_call_for_region(
         }
     }
 
-    let hp_tag = record.aux(b"HP").ok().and_then(|aux| match aux {
-        rust_htslib::bam::record::Aux::U8(val) => Some(Phase::from_u8(val)?),
-        rust_htslib::bam::record::Aux::I32(val) if (0..=255).contains(&val) => {
-            Some(Phase::from_u8(val as u8)?)
-        }
-        _ => None,
-    });
-
-    // The phase set only matters for reads with an HP tag, so untagged reads skip the lookup
-    let phase_set = hp_tag.and_then(|_| match record.aux(b"PS").ok()? {
-        rust_htslib::bam::record::Aux::I8(v) => Some(i64::from(v)),
-        rust_htslib::bam::record::Aux::U8(v) => Some(i64::from(v)),
-        rust_htslib::bam::record::Aux::I16(v) => Some(i64::from(v)),
-        rust_htslib::bam::record::Aux::U16(v) => Some(i64::from(v)),
-        rust_htslib::bam::record::Aux::I32(v) => Some(i64::from(v)),
-        rust_htslib::bam::record::Aux::U32(v) => Some(i64::from(v)),
-        _ => None,
-    });
+    // Haplotype tags and the molecule are filled in by the caller, once per read
+    let (hp_tag, phase_set) = (None, None);
 
     if clipped {
         Call {
@@ -369,8 +420,9 @@ fn get_str_call_for_region(
 /// Depending on the genotype configuration:
 /// - **Unphased mode**: Splits all reads into two groups and returns median of each
 /// - **Phased mode**: Separates reads by HP tag (1 vs 2) and returns median per haplotype
-///   - Falls back to a rank-order split of all reads when one or both haplotypes have no
-///     HP-tagged reads at the locus (e.g. runs of homozygosity, gaps between phase blocks)
+///   - Falls back to a rank-order split of all reads, tagged and untagged, when either
+///     haplotype has fewer than `--support` tagged reads (e.g. runs of homozygosity, gaps
+///     between phase blocks) or the tagged reads come from more than one phase set
 ///
 /// # Arguments
 /// * `read_infos` - Pre-computed read information for all reads in the batch
@@ -616,9 +668,10 @@ pub fn process_batch_with_reader(
                 if record.is_secondary() {
                     continue;
                 }
-                // Looked up only once the read produces a call, so reads that miss every locus
-                // skip the SA tag
+                // Looked up once per read, and only once it produces a call, so reads that miss
+                // every locus skip the tags
                 let mut molecule: Option<Option<u64>> = None;
+                let mut phase: Option<(Option<Phase>, Option<i64>)> = None;
                 let read_start = record.reference_start() as u32;
                 let read_end = record.reference_end() as u32;
 
@@ -635,7 +688,10 @@ pub fn process_batch_with_reader(
                             &(repeat.start, repeat.end),
                             genotype.no_extend,
                         );
-                        call.molecule = *molecule.get_or_insert_with(|| molecule_id(&record));
+                        call.molecule = *molecule
+                            .get_or_insert_with(|| molecule_id(&record, &batch.chromosome));
+                        (call.hp_tag, call.phase_set) =
+                            *phase.get_or_insert_with(|| phase_tags(&record));
                         call.supplementary = record.is_supplementary();
 
                         calls_map
@@ -768,9 +824,10 @@ pub fn process_batch_with_dedicated_reader(
                 if record.is_secondary() {
                     continue;
                 }
-                // Looked up only once the read produces a call, so reads that miss every locus
-                // skip the SA tag
+                // Looked up once per read, and only once it produces a call, so reads that miss
+                // every locus skip the tags
                 let mut molecule: Option<Option<u64>> = None;
+                let mut phase: Option<(Option<Phase>, Option<i64>)> = None;
                 let read_start = record.reference_start() as u32;
                 let read_end = record.reference_end() as u32;
 
@@ -787,7 +844,10 @@ pub fn process_batch_with_dedicated_reader(
                             &(repeat.start, repeat.end),
                             genotype.no_extend,
                         );
-                        call.molecule = *molecule.get_or_insert_with(|| molecule_id(&record));
+                        call.molecule = *molecule
+                            .get_or_insert_with(|| molecule_id(&record, &batch.chromosome));
+                        (call.hp_tag, call.phase_set) =
+                            *phase.get_or_insert_with(|| phase_tags(&record));
                         call.supplementary = record.is_supplementary();
 
                         calls_map
@@ -1135,11 +1195,18 @@ mod tests {
         );
     }
 
-    /// An alignment at `pos` (0-based) carrying `sa` as its SA tag, named `name`
-    fn aligned(name: &[u8], pos: i64, reverse: bool, sa: Option<&str>) -> rust_htslib::bam::Record {
-        use rust_htslib::bam::record::{Aux, Cigar, CigarString};
+    /// An alignment at `pos` (0-based) with `cigar`, carrying `sa` as its SA tag
+    fn aligned(pos: i64, reverse: bool, cigar: &str, sa: Option<&str>) -> rust_htslib::bam::Record {
+        use rust_htslib::bam::record::{Aux, CigarString};
+        let cigar = CigarString::try_from(cigar).unwrap();
+        let len = cigar
+            .iter()
+            .filter(|op| matches!(op.char(), 'M' | 'I' | 'S' | '=' | 'X'))
+            .map(|op| op.len() as usize)
+            .sum();
         let mut r = rust_htslib::bam::Record::new();
-        r.set(name, Some(&CigarString(vec![Cigar::Match(4)])), b"ACGT", &[30; 4]);
+        // An empty name, as CRAM records have when names are not decoded
+        r.set(b"", Some(&cigar), &vec![b'A'; len], &vec![30; len]);
         r.set_pos(pos);
         if reverse {
             r.set_reverse();
@@ -1152,19 +1219,36 @@ mod tests {
 
     #[test]
     fn test_molecule_id_comes_from_the_alignments_not_the_name() {
-        // Pieces of one read at 1-based 1000 (+) and 5000 (-), each listing the other
-        let primary = aligned(b"", 999, false, Some("chr9,5000,-,100S4M,60,0;"));
-        let supplementary = aligned(b"", 4999, true, Some("chr9,1000,+,4M100S,60,0;"));
-        assert!(molecule_id(&primary).is_some());
-        assert_eq!(molecule_id(&primary), molecule_id(&supplementary));
+        // One read in two pieces: 1-based 1000 (+, 4M100S) and 5000 (-, 100S4M in reference
+        // orientation, here hard-clipped), each listing the other
+        let primary = aligned(999, false, "4M100S", Some("chr9,5000,-,100S4M,60,0;"));
+        let supplementary = aligned(4999, true, "100H4M", Some("chr9,1000,+,4M100S,60,0;"));
+        let id = molecule_id(&primary, "chr9");
+        assert!(id.is_some());
+        assert_eq!(id, molecule_id(&supplementary, "chr9"));
 
-        // Another split read with the same (here: empty) name, as CRAM gives without QNAME
-        // decoding, is a different molecule
-        let other = aligned(b"", 999, false, Some("chr9,7000,+,100S4M,60,0;"));
-        assert_ne!(molecule_id(&primary), molecule_id(&other));
+        // Another split read is a different molecule, although names are equal (empty)
+        let other = aligned(999, false, "4M100S", Some("chr9,7000,-,100S4M,60,0;"));
+        assert_ne!(id, molecule_id(&other, "chr9"));
 
-        // A read aligned in one piece has no molecule id
-        assert_eq!(molecule_id(&aligned(b"r1", 999, false, None)), None);
+        // So is one starting and splitting at the same positions but elsewhere in the read
+        // (targeted sequencing), or with its other piece on another chromosome
+        let same_positions = aligned(999, false, "4M250S", Some("chr9,5000,-,250S4M,60,0;"));
+        assert_ne!(id, molecule_id(&same_positions, "chr9"));
+        let other_chromosome = aligned(999, false, "4M100S", Some("chr2,5000,-,100S4M,60,0;"));
+        assert_ne!(id, molecule_id(&other_chromosome, "chr9"));
+
+        // A read aligned in one piece has no molecule id, and a malformed SA tag gives none
+        assert_eq!(molecule_id(&aligned(999, false, "4M", None), "chr9"), None);
+        assert_eq!(molecule_id(&aligned(999, false, "4M", Some("chr9,x,+,4M")), "chr9"), None);
+    }
+
+    #[test]
+    fn test_clip_and_span_treat_soft_and_hard_clips_alike() {
+        let soft = clip_and_span(parse_cigar("30S5M2I3D4N2=1X10S").unwrap().into_iter());
+        assert_eq!(soft, (30, 15));
+        assert_eq!(clip_and_span(parse_cigar("20H10S5M").unwrap().into_iter()), (30, 5));
+        assert_eq!(parse_cigar("4294967296M"), None);
     }
 
     #[test]

@@ -134,7 +134,7 @@ Options:
   -R, --region-file <REGION_FILE>  Bed file with region(s) to genotype expansion(s) in
       --preset <PRESET>            Use a predefined TR catalog: pathogenic, adotto, trexplorer, or codis
   -m, --minlen <MINLEN>            minimal length of insertion/deletion operation, inclusive [default: 2]
-  -s, --support <SUPPORT>          minimal number of supporting reads [default: 3]
+  -s, --support <SUPPORT>          minimal number of supporting reads (phased: tagged reads per haplotype) [default: 3]
   -t, --threads <THREADS>          Number of parallel threads to use [default: 1]
   -u, --unphased                   If reads have to be considered unphased
       --require-spanning           Only report genotypes supported by spanning reads; loci covered only by soft-clipped reads are reported as missing
@@ -279,7 +279,7 @@ STR Genotyping Mode Options (default mode, without --unmapped):
   -R, --region-file <REGION_FILE>        Bed file with region(s) to genotype expansion(s) in
       --preset <PRESET>                  Use a predefined TR catalog (pathogenic, adotto, trexplorer, or codis)
   -m, --minlen <MINLEN>                  Minimal length of insertion/deletion operation, inclusive [default: 2]
-  -s, --support <SUPPORT>                Minimal number of supporting reads [default: 3]
+  -s, --support <SUPPORT>                Minimal number of supporting reads (phased: tagged reads per haplotype) [default: 3]
   -u, --unphased                         If reads have to be considered unphased
       --require-spanning                 Only report genotypes supported by spanning reads; loci covered only by soft-clipped reads are reported as missing
       --noextend                         Disable the 10bp padding added around each target interval; use when targets are already padded
