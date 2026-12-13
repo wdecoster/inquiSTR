@@ -850,7 +850,7 @@ Arguments:
 
 Options:
   -o, --output <OUTPUT>            SVG output file name for interactive PCA plot (open in browser for interactivity) [default: pca_plot.svg]
-  -c, --components <COMPONENTS>    Number of principal components to compute (currently only first 2 are plotted) [default: 10]
+  -c, --components <COMPONENTS>    Number of principal components to compute and write to --scores (at least 2; PC1 and PC2 are plotted) [default: 10]
   -t, --threads <THREADS>          Number of threads to use for parallel processing [default: 1]
   -a, --aggregation <AGGREGATION>  Method for aggregating H1/H2 allele lengths: max (default), min, or sum (only applies to STR files, ignored for kmer files) [default: max]
       --scores <SCORES>            Output file for PC scores (tab-separated: sample, PC1, PC2, ...) to use as covariates
@@ -863,7 +863,7 @@ Options:
 # Basic PCA analysis
 inquiSTR pca combined.tsv
 
-# Compute more principal components (only first 2 are plotted) 
+# Compute 20 principal components (PC1 and PC2 are plotted, all 20 go to the scores file)
 # and save PC scores to a file for use as covariates in association testing
 inquiSTR pca combined.tsv --components 20 --output pca.svg --scores pc_scores.tsv
 

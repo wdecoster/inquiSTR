@@ -387,12 +387,7 @@ fn parse_combined_str_file_with_selection(
     };
 
     // Extract sample names from validated header
-    let sample_names: Vec<String> = (0..num_samples)
-        .map(|i| {
-            let h1_col = header_fields[crate::filetype::STR_FIXED_COLUMNS + i * 2];
-            h1_col.trim_end_matches("_H1").to_string()
-        })
-        .collect();
+    let sample_names = crate::filetype::str_sample_names(&header_fields, num_samples);
 
     // Two-pass approach for large datasets with feature selection
     if let Some(max_features) = max_features {
@@ -1078,36 +1073,63 @@ fn parallel_data_loading(
     data_matrix
 }
 
-/// Quick estimate of feature count without loading entire file
+/// Number of loci (data rows) in a combined file, counted exactly.
+///
+/// This used to be extrapolated from the file size at 100 bytes per row, which is wrong for
+/// gzipped files and for wide cohorts (a 2,021-sample row is ~12 kB): a 260k-locus file was
+/// reported as 2.5 million. Counting is one streaming pass over newline bytes, much cheaper than
+/// the PCA itself, and the result is remembered per file because three steps ask for it.
 fn estimate_feature_count(combined: &std::path::Path) -> usize {
-    let file = crate::utils::reader(&combined.to_string_lossy());
-    let mut lines = file.lines();
-
-    // Skip metadata lines and header
-    let _header = crate::utils::skip_metadata_lines(&mut lines, &combined.to_string_lossy());
-
-    // Count first few hundred lines to estimate total
-    let sample_size = 500;
-    let mut count = 0;
-
-    for line_result in lines.take(sample_size) {
-        let _line = line_result.unwrap_or_else(|e| {
-            eprintln!("ERROR: Failed to read line while estimating feature count: {}", e);
-            std::process::exit(1);
-        });
-        count += 1;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static COUNTS: OnceLock<Mutex<HashMap<std::path::PathBuf, usize>>> = OnceLock::new();
+    let counts = COUNTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = combined
+        .canonicalize()
+        .unwrap_or_else(|_| combined.to_path_buf());
+    if let Some(&n) = counts.lock().unwrap().get(&key) {
+        return n;
     }
+    let n = count_data_rows(combined);
+    counts.lock().unwrap().insert(key, n);
+    n
+}
 
-    if count < sample_size {
-        // File is smaller than sample size, return exact count
-        count
-    } else {
-        // Estimate based on file size (rough approximation)
-        // This could be improved with more sophisticated estimation
-        let file_size = std::fs::metadata(combined).map(|m| m.len()).unwrap_or(0);
-        let estimated_lines = (file_size / 100).max(count as u64) as usize; // Rough estimate
-        estimated_lines.min(10_000_000) // Cap at reasonable maximum
+/// Count rows that are neither metadata (`#`), nor the column header, nor blank
+fn count_data_rows(combined: &std::path::Path) -> usize {
+    let mut reader = crate::utils::reader(&combined.to_string_lossy());
+    let mut rows = 0usize;
+    let mut header_seen = false;
+    let mut at_line_start = true;
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!(
+                    "ERROR: Failed to read {} while counting loci: {}",
+                    combined.display(),
+                    e
+                );
+                std::process::exit(1);
+            }
+        };
+        if buf.is_empty() {
+            break;
+        }
+        let len = buf.len();
+        for &b in buf {
+            if at_line_start && b != b'#' && b != b'\n' {
+                if header_seen {
+                    rows += 1;
+                } else {
+                    header_seen = true;
+                }
+            }
+            at_line_start = b == b'\n';
+        }
+        reader.consume(len);
     }
+    rows
 }
 
 /// Proper PCA implementation using eigenvalue decomposition
@@ -1134,7 +1156,9 @@ fn perform_proper_pca(
         std::process::exit(1);
     }
 
-    let n_components = n_components.min(n_samples.min(n_features));
+    // Centring removes one dimension: at most n_samples - 1 components carry information, any
+    // further one has an eigenvalue of ~0 and scores that are numerical noise
+    let n_components = n_components.min((n_samples - 1).min(n_features));
 
     // Step 1: Standardize the data (center and scale each feature to unit variance)
     // This ensures all features contribute equally regardless of their absolute scale,
@@ -1302,13 +1326,20 @@ fn create_pca_plot(
 pub fn pca(
     combined: PathBuf,
     output: String,
-    _n_components: usize,
+    n_components: usize,
     threads: usize,
     aggregation: AlleleAggregation,
     scores_output: Option<PathBuf>,
 ) {
     if !combined.exists() {
         eprintln!("ERROR: Combined file does not exist: {}", combined.display());
+        std::process::exit(1);
+    }
+    if n_components < 2 {
+        eprintln!(
+            "ERROR: --components must be at least 2 (PC1 and PC2 are plotted), got {}.",
+            n_components
+        );
         std::process::exit(1);
     }
 
@@ -1354,7 +1385,7 @@ pub fn pca(
     // Pre-determine if we need feature selection based on a quick file scan
     let estimated_features = estimate_feature_count(combined.as_path());
     let feature_name = if is_kmer_file { "kmers" } else { "STR regions" };
-    println!("Estimated {} {} in file", estimated_features, feature_name);
+    println!("{} {} in file", estimated_features, feature_name);
 
     let max_features = if estimated_features > 100_000 {
         // For massive datasets (>100k loci), be very aggressive
@@ -1415,17 +1446,36 @@ pub fn pca(
         // Feature names not collected to save memory
     }
 
-    let n_components = 2; // For now, stick to 2D visualization
-    if data_matrix.ncols() < n_components {
+    // The plot needs PC1 and PC2; beyond that, as many components as requested and the data allow
+    if data_matrix.ncols() < 2 {
         let feature_name = if is_kmer_file { "kmers" } else { "STR regions" };
         eprintln!(
-            "ERROR: PCA needs at least {} {} with usable data, but only {} remain.",
-            n_components,
+            "ERROR: PCA needs at least 2 {} with usable data, but only {} remain.",
             feature_name,
             data_matrix.ncols()
         );
         std::process::exit(1);
     }
+    // Centring removes one dimension: with n samples at most n - 1 components carry information
+    let max_components = data_matrix.ncols().min(sample_names.len() - 1);
+    if max_components < 2 {
+        eprintln!(
+            "ERROR: PCA needs at least 3 samples to compute PC1 and PC2, but only {} found.",
+            sample_names.len()
+        );
+        std::process::exit(1);
+    }
+    if n_components > max_components {
+        eprintln!(
+            "Warning: {} components requested, but the data ({} samples x {} features) allow {}; computing {}.",
+            n_components,
+            sample_names.len(),
+            data_matrix.ncols(),
+            max_components,
+            max_components
+        );
+    }
+    let n_components = n_components.min(max_components);
 
     println!("Performing proper PCA with {} components...", n_components);
     let (pca_data, explained_variance, _eigenvectors) =
@@ -1435,7 +1485,11 @@ pub fn pca(
     for i in 0..n_components {
         println!("  PC{}: {:.1}% variance explained", i + 1, explained_variance[i]);
     }
-    println!("  Total explained by PC1+PC2: {:.1}%", explained_variance.iter().sum::<f64>());
+    println!(
+        "  Total explained by PC1-PC{}: {:.1}%",
+        n_components,
+        explained_variance.iter().sum::<f64>()
+    );
 
     // Memory usage summary
     let matrix_size_mb = (data_matrix.len() * std::mem::size_of::<f64>()) as f64 / 1_048_576.0;
@@ -1513,6 +1567,75 @@ mod tests {
             assert!(!selected.is_empty());
             assert!(selected.iter().all(|i| i % 4 != 0), "{selected:?}");
         }
+    }
+
+    #[test]
+    fn test_components_limited_to_sample_rank() {
+        // 4 samples: centring leaves rank 3, so a 4th component would be numerical noise
+        let mut data = Array2::<f64>::zeros((4, 6));
+        for i in 0..4 {
+            for j in 0..6 {
+                data[[i, j]] = ((i * 7 + j * j * 3 + i * j) % 11) as f64;
+            }
+        }
+        let (scores, variance, _) = perform_proper_pca(&data, 10);
+        assert_eq!(scores.ncols(), 3);
+        assert!(variance.iter().all(|v| *v > 1e-6), "{variance:?}");
+    }
+
+    #[test]
+    fn test_locus_count_is_exact_for_wide_gzipped_files() {
+        // The old size-based estimate gave ~10x too many loci for a wide, gzipped file
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.tsv.gz");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        writeln!(gz, "# file_type=combined_call").unwrap();
+        writeln!(gz, "# version=test").unwrap();
+        let header: Vec<String> = (0..300).map(|s| format!("s{s}_H1\ts{s}_H2")).collect();
+        writeln!(gz, "chromosome\tbegin\tend\tinfo\t{}", header.join("\t")).unwrap();
+        for i in 0..1234 {
+            let vals = vec!["12\t-3"; 300].join("\t");
+            writeln!(gz, "chr1\t{}\t{}\tCAG\t{}", i * 100, i * 100 + 30, vals).unwrap();
+        }
+        gz.finish().unwrap();
+        assert_eq!(count_data_rows(&path), 1234);
+        assert_eq!(estimate_feature_count(&path), 1234);
+    }
+
+    #[test]
+    fn test_scores_file_holds_requested_components() {
+        // Used to be hard-coded to 2 components whatever --components said
+        let dir = tempfile::tempdir().unwrap();
+        let combined = dir.path().join("combined.tsv");
+        let mut f = std::fs::File::create(&combined).unwrap();
+        writeln!(f, "# file_type=combined_call").unwrap();
+        let samples = ["a", "b", "c", "d", "e", "f"];
+        let header: Vec<String> = samples.iter().map(|s| format!("{s}_H1\t{s}_H2")).collect();
+        writeln!(f, "chromosome\tbegin\tend\tinfo\t{}", header.join("\t")).unwrap();
+        for i in 0..12usize {
+            let vals: Vec<String> = (0..samples.len())
+                .map(|j| format!("{}\t{}", (i * 7 + j * j * 3 + i * j) % 11, (i + 2 * j) % 5))
+                .collect();
+            writeln!(f, "chr1\t{}\t{}\tCAG\t{}", i * 100, i * 100 + 30, vals.join("\t")).unwrap();
+        }
+        drop(f);
+        let scores = dir.path().join("scores.tsv");
+        let svg = dir.path().join("pca.svg");
+        pca(
+            combined,
+            svg.to_string_lossy().to_string(),
+            3,
+            0,
+            AlleleAggregation::Max,
+            Some(scores.clone()),
+        );
+        let text = std::fs::read_to_string(&scores).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next().unwrap(), "sample\tPC1\tPC2\tPC3");
+        let rows: Vec<&str> = lines.collect();
+        assert_eq!(rows.len(), samples.len());
+        assert!(rows.iter().all(|r| r.split('\t').count() == 4), "{rows:?}");
     }
 
     #[test]

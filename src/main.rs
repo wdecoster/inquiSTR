@@ -567,7 +567,7 @@ enum Commands {
         #[clap(short, long, value_parser, default_value_t=String::from("pca_plot.svg"))]
         output: String,
 
-        /// Number of principal components to compute (currently only first 2 are plotted)
+        /// Number of principal components to compute and write to --scores (at least 2; PC1 and PC2 are plotted)
         #[clap(short, long, value_parser, default_value_t = 10)]
         components: usize,
 
