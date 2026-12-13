@@ -41,15 +41,24 @@ use std::path::{Path, PathBuf};
 pub fn catalog_sha256(path: &Path) -> Option<String> {
     // Provenance is an optional field, so a missing catalog must degrade to "unknown" rather
     // than abort: `utils::reader` exits the process when it cannot open a file.
+    catalog_sha256_in(path, &crate::repeats::preset_cache_dir())
+}
+
+/// `catalog_sha256` with the memo kept under `cache_root`.
+///
+/// The cache location is a parameter so that tests can each use their own directory: setting
+/// `XDG_CACHE_HOME` instead changes it for the whole process, and tests running in parallel then
+/// write their memo into another test's (deleted) temporary directory.
+fn catalog_sha256_in(path: &Path, cache_root: &Path) -> Option<String> {
     if !path.is_file() {
         return None;
     }
-    if let Some(cached) = read_cached(path) {
+    if let Some(cached) = read_cached(path, cache_root) {
         return Some(cached);
     }
     let before = stamp(path)?;
     let digest = hash_decompressed(path)?;
-    write_cached(path, &digest, before);
+    write_cached(path, cache_root, &digest, before);
     Some(digest)
 }
 
@@ -92,11 +101,13 @@ pub fn genome_sha256(chrom_lengths: &HashMap<String, u64>) -> String {
 }
 
 /// Where the memoised digest for `path` lives
-fn cache_path(path: &Path) -> Option<PathBuf> {
-    // Reuses the catalog cache location rather than re-deriving it: a second copy of that logic
-    // drifted from the original (no macOS branch, no absolute-path filter) and scattered
-    // fingerprint directories into whatever the working directory happened to be.
-    let dir = crate::repeats::preset_cache_dir().join("fingerprints");
+///
+/// `cache_root` is the catalog cache location (`repeats::preset_cache_dir()` outside tests),
+/// reused rather than re-derived: a second copy of that logic drifted from the original (no
+/// macOS branch, no absolute-path filter) and scattered fingerprint directories into whatever
+/// the working directory happened to be.
+fn cache_path(path: &Path, cache_root: &Path) -> Option<PathBuf> {
+    let dir = cache_root.join("fingerprints");
     std::fs::create_dir_all(&dir).ok()?;
     // Key on the full path so two catalogs with the same basename cannot collide
     let mut hasher = Sha256::new();
@@ -151,9 +162,9 @@ fn stamp(path: &Path) -> Option<Stamp> {
     Some(Stamp { size: meta.len(), mtime, ino: meta.ino(), dev: meta.dev() })
 }
 
-fn read_cached(path: &Path) -> Option<String> {
+fn read_cached(path: &Path, cache_root: &Path) -> Option<String> {
     let current = stamp(path)?;
-    let contents = std::fs::read_to_string(cache_path(path)?).ok()?;
+    let contents = std::fs::read_to_string(cache_path(path, cache_root)?).ok()?;
     let mut fields = contents.trim().split('\t');
     let digest = fields.next()?;
     let cached = Stamp::decode(&mut fields)?;
@@ -167,14 +178,14 @@ fn read_cached(path: &Path) -> Option<String> {
     }
 }
 
-fn write_cached(path: &Path, digest: &str, before: Stamp) {
+fn write_cached(path: &Path, cache_root: &Path, digest: &str, before: Stamp) {
     // The stamp is taken before hashing and re-checked here. If the catalog changed while it was
     // being read, the digest describes content no longer at this path, and pairing it with the
     // new stamp would serve a wrong answer indefinitely.
     if stamp(path) != Some(before) {
         return;
     }
-    let Some(cache) = cache_path(path) else {
+    let Some(cache) = cache_path(path, cache_root) else {
         return;
     };
     // Written atomically. A workflow manager will start many `call` processes at once, all of
@@ -298,46 +309,54 @@ mod tests {
 
     #[test]
     fn test_memoised_digest_is_reused_and_invalidated() {
-        // Redirect the memo into a temporary cache so the test never writes to the user's own
-        let home = tempfile::tempdir().unwrap();
-        unsafe { std::env::set_var("XDG_CACHE_HOME", home.path()) };
+        // A private temporary cache: never the user's own, never another test's
+        let cache = tempfile::tempdir().unwrap();
+        let cache = cache.path();
 
         let mut f = tempfile::Builder::new().suffix(".bed").tempfile().unwrap();
         f.write_all(b"chr1\t100\t130\tCAG\n").unwrap();
         f.flush().unwrap();
-        let first = catalog_sha256(f.path()).unwrap();
-        assert_eq!(catalog_sha256(f.path()).unwrap(), first, "second call must hit the cache");
+        let first = catalog_sha256_in(f.path(), cache).unwrap();
+        assert_eq!(
+            catalog_sha256_in(f.path(), cache).unwrap(),
+            first,
+            "second call must hit the cache"
+        );
 
         // A same-size rewrite within the same second must still invalidate the memo. With a
         // whole-second mtime this returned the previous file's digest.
         std::fs::write(f.path(), b"chr1\t100\t130\tCAC\n").unwrap();
-        let same_second = catalog_sha256(f.path()).unwrap();
+        let same_second = catalog_sha256_in(f.path(), cache).unwrap();
         assert_ne!(same_second, first, "same-size rewrite must not serve a stale digest");
         assert_eq!(same_second, hash_decompressed(f.path()).unwrap());
 
         // A restored file carrying an old mtime must invalidate too, via inode identity
         std::fs::write(f.path(), b"chr1\t100\t130\tCAG\n").unwrap();
-        assert_eq!(catalog_sha256(f.path()).unwrap(), first);
+        assert_eq!(catalog_sha256_in(f.path(), cache).unwrap(), first);
     }
 
     #[test]
     fn test_corrupt_memo_recomputes_rather_than_returning_junk() {
-        let home = tempfile::tempdir().unwrap();
-        unsafe { std::env::set_var("XDG_CACHE_HOME", home.path()) };
+        let cache = tempfile::tempdir().unwrap();
+        let cache = cache.path();
         let mut f = tempfile::Builder::new().suffix(".bed").tempfile().unwrap();
         f.write_all(b"chr1\t100\t130\tCAG\n").unwrap();
         f.flush().unwrap();
-        let good = catalog_sha256(f.path()).unwrap();
+        let good = catalog_sha256_in(f.path(), cache).unwrap();
 
         // A 64-character non-hex first field must not be handed back as a digest
-        let memo = cache_path(f.path()).unwrap();
+        let memo = cache_path(f.path(), cache).unwrap();
         let st = stamp(f.path()).unwrap();
         std::fs::write(&memo, format!("{}\t{}\n", "Z".repeat(64), st.encode())).unwrap();
-        assert_eq!(catalog_sha256(f.path()).unwrap(), good, "junk memo must be recomputed");
+        assert_eq!(
+            catalog_sha256_in(f.path(), cache).unwrap(),
+            good,
+            "junk memo must be recomputed"
+        );
 
         for junk in ["", "not a memo", "abc\t1\t2"] {
             std::fs::write(&memo, junk).unwrap();
-            assert_eq!(catalog_sha256(f.path()).unwrap(), good);
+            assert_eq!(catalog_sha256_in(f.path(), cache).unwrap(), good);
         }
     }
 
