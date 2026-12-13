@@ -93,3 +93,21 @@ The first four columns are the same as in the individual call file. Each subsequ
 | `DP` | Reads counted at the locus: MAPQ above 10, secondary alignments excluded, a split read once |
 
 `RB`, `FRB` and `SUPPORT` always have two values; at a haploid locus the second is `.` (or `0` for `SUPPORT`), for example `GT:RB:FRB:SUPPORT:DP` = `1:104,.:166,.:10,0:10`.
+
+## Association results (`association`)
+
+One row per tested variant, tab-separated, with a header line. For a binary outcome:
+
+| Column | Description |
+|--------|-------------|
+| `VariantID` | `chromosome:begin-end` (STR) or the kmer |
+| `OR` | Odds ratio per unit of the variant (per bp for STR lengths) |
+| `OR_L95`, `OR_U95` | 95% interval of the odds ratio: Wald, or the profile penalised-likelihood interval for Firth fits (can be `inf` on an open side, `NaN` if a bound could not be found) |
+| `OR_stdErr` | Standard error of log(OR) |
+| `Pvalue` | Wald test, or the penalised likelihood-ratio test for Firth fits |
+| `N`, `AvgSize` | Samples tested and their mean value |
+| `<level>_N`, `<level>_AvgSize`, `<level>_MaxSize` | The same per outcome group, in `--binary-order` |
+| `Pvalue_bonf` | Bonferroni-corrected p-value over all tested variants |
+| `Firth` | `yes` if logistic regression did not converge (separation) and the variant was refitted with Firth's penalised regression |
+
+For a continuous outcome: `VariantID`, `Beta`, `Beta_L95`, `Beta_U95`, `Beta_stdErr`, `Pvalue`, `N`, `AvgSize`, `MinSize`, `MaxSize`, `Pvalue_bonf` (linear regression, t test).

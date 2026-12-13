@@ -123,7 +123,7 @@ pub fn run_association(
         .expect("Failed to build thread pool");
 
     // Process variants in parallel
-    let results: Vec<Option<VariantResult>> = pool.install(|| {
+    let results: Vec<VariantOutcome> = pool.install(|| {
         variant_lines
             .par_iter()
             .map(|line| {
@@ -143,9 +143,18 @@ pub fn run_association(
             .collect()
     });
 
-    // Collect non-None results
-    let mut valid_results: Vec<VariantResult> = results.into_iter().flatten().collect();
+    // Collect tested variants; count those whose model could not be fitted
+    let mut valid_results: Vec<VariantResult> = Vec::new();
+    let mut fit_failed = 0usize;
+    for outcome in results {
+        match outcome {
+            VariantOutcome::Tested(r) => valid_results.push(*r),
+            VariantOutcome::Filtered => {}
+            VariantOutcome::FitFailed => fit_failed += 1,
+        }
+    }
     let variants_written = valid_results.len();
+    let firth_count = valid_results.iter().filter(|r| r.firth).count();
 
     if !quiet {
         let pass_rate = if total_variants > 0 {
@@ -156,6 +165,19 @@ pub fn run_association(
         eprintln!(
             "Processed {} variants, {} passed filters ({}% pass rate)",
             total_variants, variants_written, pass_rate
+        );
+        if outcometype == "binary" {
+            eprintln!(
+                "{} variants showed separation and were tested with Firth's penalised regression (Firth column)",
+                firth_count
+            );
+        }
+    }
+    if fit_failed > 0 {
+        // Not hidden in the pass rate: these passed the filters but could not be tested
+        eprintln!(
+            "Warning: {} variants passed the filters but the model could not be fitted; they are not in the output",
+            fit_failed
         );
     }
 
@@ -626,6 +648,17 @@ struct VariantResult {
     max_size: Option<f64>,
     // Bonferroni
     pvalue_bonf: Option<f64>,
+    /// Refitted with Firth's penalised regression because of separation (binary only)
+    firth: bool,
+}
+
+/// What happened to one variant line
+enum VariantOutcome {
+    Tested(Box<VariantResult>),
+    /// Left out by a filter (call rate, no variation, minimal length) or malformed
+    Filtered,
+    /// The model could not be fitted, even with Firth's penalised regression
+    FitFailed,
 }
 
 // ---------------------------------------------------------------------------
@@ -644,13 +677,13 @@ fn process_variant_line(
     minimal_length: Option<f64>,
     input_type: &InputType,
     total_phenotyped: usize,
-) -> Option<VariantResult> {
+) -> VariantOutcome {
     let fields: Vec<&str> = line.trim().split('\t').collect();
 
     let (variant_id, values) = match input_type {
         InputType::Kmer => {
             if fields.len() < 1 + sample_names.len() {
-                return None;
+                return VariantOutcome::Filtered;
             }
             let kmer = fields[0].to_string();
             let vals: Vec<Option<f64>> = fields[1..1 + sample_names.len()]
@@ -661,7 +694,7 @@ fn process_variant_line(
         }
         InputType::Str => {
             if fields.len() < 4 + 2 * sample_names.len() {
-                return None;
+                return VariantOutcome::Filtered;
             }
             let vid = format!("{}:{}-{}", fields[0], fields[1], fields[2]);
             let mut vals = Vec::with_capacity(sample_names.len());
@@ -700,7 +733,7 @@ fn process_variant_line(
 
     // Check call rate
     if total_phenotyped == 0 || (n as f64 / total_phenotyped as f64) < missing_cutoff {
-        return None;
+        return VariantOutcome::Filtered;
     }
 
     // Check variance
@@ -709,7 +742,7 @@ fn process_variant_line(
         .iter()
         .all(|&v| (v - first).abs() < f64::EPSILON)
     {
-        return None;
+        return VariantOutcome::Filtered;
     }
 
     // Check minimal length filter
@@ -719,7 +752,7 @@ fn process_variant_line(
             .cloned()
             .fold(f64::NEG_INFINITY, f64::max);
         if max_val <= min_len {
-            return None;
+            return VariantOutcome::Filtered;
         }
     }
 
@@ -735,27 +768,42 @@ fn process_variant_line(
         }
     }
 
-    // Fit model
-    let fit_result = if outcometype == "binary" {
-        fit_logistic(&x, &pheno_vals, n, p)
-    } else {
-        fit_gaussian(&x, &pheno_vals, n, p)
-    };
-
-    let (beta, se, pval) = fit_result?;
-
-    // Extract the variant coefficient (index 1)
-    let variant_beta = beta[1];
-    let variant_se = se[1];
-    let variant_pval = pval[1];
+    // Fit model; for the variant coefficient (index 1) keep estimate, standard error, p-value
+    // A model with no residual degrees of freedom cannot be fitted: too few called samples
+    // for the covariates is a filter outcome, not a failed fit
+    if n <= p {
+        return VariantOutcome::Filtered;
+    }
+    // 95% interval for β: Wald, or the profile interval for Firth fits
+    let (variant_beta, variant_se, variant_pval, (beta_l95, beta_u95), firth) =
+        if outcometype == "binary" {
+            let Some(fit) = fit_logistic(&x, &pheno_vals, n, p) else {
+                return VariantOutcome::FitFailed;
+            };
+            if fit.needs_firth() {
+                match fit_firth(&x, &pheno_vals, n, p) {
+                    Some(f) => (f.beta, f.se, f.pval, (f.lower, f.upper), true),
+                    None => return VariantOutcome::FitFailed,
+                }
+            } else {
+                let (b, se) = (fit.beta[1], fit.se[1]);
+                (b, se, fit.pval[1], (b - 1.96 * se, b + 1.96 * se), false)
+            }
+        } else {
+            let Some((beta, se, pval)) = fit_gaussian(&x, &pheno_vals, n, p) else {
+                return VariantOutcome::FitFailed;
+            };
+            let (b, s) = (beta[1], se[1]);
+            (b, s, pval[1], (b - 1.96 * s, b + 1.96 * s), false)
+        };
 
     // Calculate effect and CI
     let avg_size = variant_vals.iter().sum::<f64>() / n as f64;
 
     if outcometype == "binary" {
         let or = variant_beta.exp();
-        let or_l95 = (variant_beta - 1.96 * variant_se).exp();
-        let or_u95 = (variant_beta + 1.96 * variant_se).exp();
+        let or_l95 = beta_l95.exp();
+        let or_u95 = beta_u95.exp();
 
         // Group statistics
         let group_stats = pheno.binary_levels.as_ref().map(|_levels| {
@@ -784,7 +832,7 @@ fn process_variant_line(
             stats
         });
 
-        Some(VariantResult {
+        VariantOutcome::Tested(Box::new(VariantResult {
             variant_id,
             effect: or,
             effect_l95: or_l95,
@@ -797,17 +845,16 @@ fn process_variant_line(
             min_size: None,
             max_size: None,
             pvalue_bonf: None,
-        })
+            firth,
+        }))
     } else {
-        let beta_l95 = variant_beta - 1.96 * variant_se;
-        let beta_u95 = variant_beta + 1.96 * variant_se;
         let min_size = variant_vals.iter().cloned().fold(f64::INFINITY, f64::min);
         let max_size = variant_vals
             .iter()
             .cloned()
             .fold(f64::NEG_INFINITY, f64::max);
 
-        Some(VariantResult {
+        VariantOutcome::Tested(Box::new(VariantResult {
             variant_id,
             effect: variant_beta,
             effect_l95: beta_l95,
@@ -820,7 +867,8 @@ fn process_variant_line(
             min_size: Some(min_size),
             max_size: Some(max_size),
             pvalue_bonf: None,
-        })
+            firth,
+        }))
     }
 }
 
@@ -923,15 +971,33 @@ fn fit_gaussian(
     Some((betas, ses, pvals))
 }
 
+/// Result of the standard logistic fit
+struct LogisticFit {
+    beta: Vec<f64>,
+    se: Vec<f64>,
+    pval: Vec<f64>,
+    /// IRLS reached the (relative) tolerance within the iteration limit
+    converged: bool,
+}
+
+impl LogisticFit {
+    /// Under (quasi-)complete separation the maximum likelihood estimate does not exist: the
+    /// coefficient grows every iteration and IRLS never converges, while the clamped weights
+    /// kept its standard error small, which turned a few separating samples into a p of ~0.
+    /// Such loci are refitted with Firth.
+    ///
+    /// Non-convergence is the criterion, not a fitted probability at 0 or 1: a single huge
+    /// expansion within overlapping groups also drives one probability to 0 or 1 (glm warns
+    /// about it), yet the estimate exists, IRLS converges, and the standard fit is right.
+    fn needs_firth(&self) -> bool {
+        !self.converged
+    }
+}
+
 /// Fit logistic regression via IRLS (iteratively reweighted least squares).
-/// Returns (coefficients, standard errors, p-values) or None on failure.
+/// Returns None if X'WX cannot be inverted.
 /// Avoids constructing n×n diagonal weight matrices by using element-wise operations.
-fn fit_logistic(
-    x_flat: &[f64],
-    y: &[f64],
-    n: usize,
-    p: usize,
-) -> Option<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+fn fit_logistic(x_flat: &[f64], y: &[f64], n: usize, p: usize) -> Option<LogisticFit> {
     if n <= p {
         return None;
     }
@@ -950,6 +1016,7 @@ fn fit_logistic(
     let mut xtwx = vec![0.0; p * p];
     let mut xtwz = vec![0.0; p];
 
+    let mut converged = false;
     for _iter in 0..max_iter {
         // η = X β, μ = sigmoid(η), w = μ(1-μ)
         for i in 0..n {
@@ -1001,17 +1068,21 @@ fn fit_logistic(
         let xtwz_vec = DVector::from_column_slice(&xtwz);
         let beta_new = &xtwx_inv * &xtwz_vec;
 
-        // Check convergence
+        // Check convergence, relative to the size of beta so that it does not depend on the
+        // units of the predictors (bp, or kmer counts in the millions)
         let mut diff_sq = 0.0;
+        let mut norm_sq = 0.0;
         for j in 0..p {
             let d = beta_new[j] - beta[j];
             diff_sq += d * d;
+            norm_sq += beta_new[j] * beta_new[j];
         }
         for j in 0..p {
             beta[j] = beta_new[j];
         }
 
-        if diff_sq.sqrt() < tol {
+        if diff_sq.sqrt() < tol * (norm_sq.sqrt() + tol) {
+            converged = true;
             break;
         }
     }
@@ -1070,7 +1141,290 @@ fn fit_logistic(
         pvals.push(pval);
     }
 
-    Some((betas, ses, pvals))
+    Some(LogisticFit { beta: betas, se: ses, pval: pvals, converged })
+}
+
+/// State of the Firth fit at one β
+struct FirthState {
+    /// Penalised log-likelihood l*(β)
+    loglik: f64,
+    /// Fitted probabilities μ and 1 - μ, both computed directly from η: 1 - sigmoid(η) loses
+    /// all precision for large η, while sigmoid(-η) keeps it
+    mu: Vec<f64>,
+    one_minus_mu: Vec<f64>,
+    /// Inverse of the information X'WX
+    cov: DMatrix<f64>,
+}
+
+/// Penalised log-likelihood of Firth's logistic regression at `beta`, with the quantities the
+/// Newton step needs: l*(β) = Σ [y log μ + (1-y) log(1-μ)] + ½ log det I(β), I = X'WX.
+/// Returns None if I is not positive definite.
+fn firth_state(x_flat: &[f64], y: &[f64], n: usize, p: usize, beta: &[f64]) -> Option<FirthState> {
+    let mut mu = vec![0.0; n];
+    let mut one_minus_mu = vec![0.0; n];
+    let mut info = DMatrix::<f64>::zeros(p, p);
+    let mut loglik = 0.0;
+    for i in 0..n {
+        let row = &x_flat[i * p..(i + 1) * p];
+        let eta: f64 = row.iter().zip(beta).map(|(a, b)| a * b).sum();
+        // log μ and log(1-μ) from η directly: stable where μ rounds to 0 or 1, and for the
+        // |η| in the thousands that a 1 kb expansion times a trial step produces
+        let log_mu = -softplus(-eta);
+        let log_1mu = -softplus(eta);
+        loglik += y[i] * log_mu + (1.0 - y[i]) * log_1mu;
+        mu[i] = sigmoid(eta);
+        one_minus_mu[i] = sigmoid(-eta);
+        let w = mu[i] * one_minus_mu[i];
+        for j in 0..p {
+            for k in j..p {
+                info[(j, k)] += w * row[j] * row[k];
+            }
+        }
+    }
+    for j in 0..p {
+        for k in 0..j {
+            info[(j, k)] = info[(k, j)];
+        }
+    }
+    let chol = info.cholesky()?;
+    let log_det: f64 = chol.l().diagonal().iter().map(|d| 2.0 * d.ln()).sum();
+    if !log_det.is_finite() || !loglik.is_finite() {
+        return None;
+    }
+    Some(FirthState { loglik: loglik + 0.5 * log_det, mu, one_minus_mu, cov: chol.inverse() })
+}
+
+/// Maximise Firth's penalised likelihood by Newton-Raphson with step halving, as R's logistf
+/// does (maxstep 5, 5 halvings). Converged when the Newton decrement U*' I^-1 U* (the expected
+/// gain of another step) is negligible: unlike logistf's bound on the raw score, this does not
+/// depend on the units of the predictors, and STR lengths in the hundreds of bp with PCs of
+/// +-40 left the score at ~1e-2 at the optimum, failing ~1,000 loci. `fixed` = (j, b) holds
+/// coefficient j at b: at 0 for the restricted model of the likelihood-ratio test, elsewhere
+/// for the profile-likelihood interval; as in logistf, the penalty still uses the information
+/// matrix of the full design. `start` is a starting β (zeros if None).
+/// Returns (β, final state) or None if it does not converge.
+fn fit_firth_model(
+    x_flat: &[f64],
+    y: &[f64],
+    n: usize,
+    p: usize,
+    fixed: Option<(usize, f64)>,
+    start: Option<&[f64]>,
+) -> Option<(Vec<f64>, FirthState)> {
+    // Convergence is linear near the optimum; very sparse loci (a few non-zero samples among
+    // a thousand) need ~150 iterations, as in logistf. Iterations are cheap (n p^2).
+    let max_iter = 500;
+    let max_step = 5.0;
+    let max_halvings = 5;
+    // Newton decrement ~ twice the log-likelihood still to gain: 1e-9 is far below what a
+    // likelihood-ratio p-value can resolve
+    let tol = 1e-9;
+    let free: Vec<usize> = (0..p).filter(|&j| Some(j) != fixed.map(|f| f.0)).collect();
+
+    let mut beta = start.map_or_else(|| vec![0.0; p], |b| b.to_vec());
+    if let Some((j, value)) = fixed {
+        beta[j] = value;
+    }
+    let mut state = firth_state(x_flat, y, n, p, &beta)?;
+    for _ in 0..max_iter {
+        // Modified score U*_j = Σ x_ij (y_i - μ_i + h_i (½ - μ_i)), h the hat-matrix diagonal
+        // and the information of the augmented data, X' diag(w(1+h)) X (as in logistf's IRLS)
+        let mut score = vec![0.0; p];
+        let mut info = DMatrix::<f64>::zeros(p, p);
+        for i in 0..n {
+            let row = &x_flat[i * p..(i + 1) * p];
+            let (mu, one_minus_mu) = (state.mu[i], state.one_minus_mu[i]);
+            let w = mu * one_minus_mu;
+            let mut quad = 0.0;
+            for j in 0..p {
+                for k in 0..p {
+                    quad += row[j] * state.cov[(j, k)] * row[k];
+                }
+            }
+            let h = w * quad;
+            // y - μ as y(1-μ) - (1-y)μ, so it stays exact where μ is close to 1
+            let r = y[i] * one_minus_mu - (1.0 - y[i]) * mu + h * (0.5 - mu);
+            let wh = w * (1.0 + h);
+            for j in 0..p {
+                score[j] += row[j] * r;
+                for k in 0..p {
+                    info[(j, k)] += wh * row[j] * row[k];
+                }
+            }
+        }
+        // Step on the free coefficients: Δ_F = (I_FF)^-1 U*_F. With the plain X'WX the step
+        // ignores the curvature of the penalty, overshoots, and oscillates towards the optimum
+        // at a few percent per iteration on cohort data.
+        let info_ff = DMatrix::from_fn(free.len(), free.len(), |a, b| info[(free[a], free[b])]);
+        let score_f = DVector::from_iterator(free.len(), free.iter().map(|&j| score[j]));
+        let step_f = info_ff.try_inverse()? * &score_f;
+        let mut step = vec![0.0; p];
+        for (a, &j) in free.iter().enumerate() {
+            step[j] = step_f[a];
+        }
+        let largest = step.iter().fold(0.0f64, |m, s| m.max(s.abs()));
+        if largest > max_step {
+            for s in step.iter_mut() {
+                *s *= max_step / largest;
+            }
+        }
+        let decrement: f64 = step_f.iter().zip(score_f.iter()).map(|(d, u)| d * u).sum();
+        if decrement.abs() < tol {
+            return Some((beta, state));
+        }
+
+        // Step halving: halve a step that lowers the penalised likelihood, up to 5 times;
+        // after that the step is taken anyway, as in logistf (convergence is still only
+        // declared on the Newton decrement at the current β)
+        let mut halvings = 0;
+        loop {
+            let candidate: Vec<f64> = beta.iter().zip(&step).map(|(b, s)| b + s).collect();
+            match firth_state(x_flat, y, n, p, &candidate) {
+                Some(next) if next.loglik >= state.loglik || halvings >= max_halvings => {
+                    beta = candidate;
+                    state = next;
+                    break;
+                }
+                None if halvings >= max_halvings => return None,
+                _ => {
+                    for s in step.iter_mut() {
+                        *s *= 0.5;
+                    }
+                    halvings += 1;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Firth fit for the variant (coefficient 1)
+struct FirthFit {
+    beta: f64,
+    se: f64,
+    pval: f64,
+    /// Profile penalised-likelihood 95% interval for β; NaN where a bound could not be found,
+    /// infinite where the likelihood never drops far enough on that side
+    lower: f64,
+    upper: f64,
+}
+
+/// Firth logistic regression for the variant (coefficient 1): penalised estimate, standard
+/// error, the p-value of the penalised likelihood-ratio test against the model with the variant
+/// coefficient fixed at 0, and the profile penalised-likelihood 95% interval. As in logistf,
+/// the interval is the profile one, not β ± 1.96 SE: the Wald interval is poor exactly where
+/// Firth is needed, and could include OR = 1 next to a likelihood-ratio p of 1e-5.
+fn fit_firth(x_flat: &[f64], y: &[f64], n: usize, p: usize) -> Option<FirthFit> {
+    if n <= p {
+        return None;
+    }
+    let (beta, full) = fit_firth_model(x_flat, y, n, p, None, None)?;
+    let (_, null) = fit_firth_model(x_flat, y, n, p, Some((1, 0.0)), Some(&beta))?;
+    let lr = (2.0 * (full.loglik - null.loglik)).max(0.0);
+    let pval = ChiSquared::new(1.0).unwrap().sf(lr);
+
+    // Standard error from the curvature of the penalised likelihood, (X' diag(w(1+h)) X)^-1,
+    // as logistf reports it; the plain (X'WX)^-1 overstates it by 10-20% in small samples
+    let mut info_pen = DMatrix::<f64>::zeros(p, p);
+    for i in 0..n {
+        let row = &x_flat[i * p..(i + 1) * p];
+        let w = full.mu[i] * full.one_minus_mu[i];
+        let mut quad = 0.0;
+        for j in 0..p {
+            for k in 0..p {
+                quad += row[j] * full.cov[(j, k)] * row[k];
+            }
+        }
+        let wh = w * (1.0 + w * quad);
+        for j in 0..p {
+            for k in 0..p {
+                info_pen[(j, k)] += wh * row[j] * row[k];
+            }
+        }
+    }
+    let se = info_pen.try_inverse()?[(1, 1)].sqrt();
+
+    // Profile interval: where 2 (l*(β̂) - l*_profile(b)) reaches the 95% point of χ²(1)
+    let target = full.loglik - 0.5 * ChiSquared::new(1.0).unwrap().inverse_cdf(0.95);
+    let lower = profile_bound(x_flat, y, n, p, &beta, target, se, -1.0);
+    let upper = profile_bound(x_flat, y, n, p, &beta, target, se, 1.0);
+    Some(FirthFit { beta: beta[1], se, pval, lower, upper })
+}
+
+/// One end of the profile penalised-likelihood interval for coefficient 1: the b on side
+/// `direction` (±1) of the estimate where the profile log-likelihood falls to `target`.
+/// Brackets the root by doubling steps of one standard error, then refines it with the
+/// Illinois variant of regula falsi; each profile fit starts from the previous one.
+#[allow(clippy::too_many_arguments)]
+fn profile_bound(
+    x_flat: &[f64],
+    y: &[f64],
+    n: usize,
+    p: usize,
+    beta_hat: &[f64],
+    target: f64,
+    se: f64,
+    direction: f64,
+) -> f64 {
+    let mut start = beta_hat.to_vec();
+    // g(b) = profile l*(b) - target: positive at the estimate, negative beyond the bound
+    let mut g = |b: f64| -> Option<f64> {
+        let (fit_beta, state) = fit_firth_model(x_flat, y, n, p, Some((1, b)), Some(&start))?;
+        start = fit_beta;
+        Some(state.loglik - target)
+    };
+    let b_hat = beta_hat[1];
+    let (mut inside, mut g_inside) = (b_hat, 0.5 * 3.841458820694124);
+    let mut step = if se.is_finite() && se > 0.0 { se } else { 1.0 };
+    let mut outside = f64::NAN;
+    let mut g_outside = f64::NAN;
+    for _ in 0..60 {
+        let b = b_hat + direction * step;
+        let Some(gb) = g(b) else { return f64::NAN };
+        if gb < 0.0 {
+            (outside, g_outside) = (b, gb);
+            break;
+        }
+        (inside, g_inside) = (b, gb);
+        step *= 2.0;
+    }
+    if outside.is_nan() {
+        // The likelihood never drops far enough: the interval is open on this side
+        return direction * f64::INFINITY;
+    }
+    // Illinois: regula falsi that halves the stale end's value so both ends keep moving
+    let tol = 1e-6 * se.max(1e-12);
+    let mut stale = 0i8;
+    for _ in 0..100 {
+        let b = outside - g_outside * (outside - inside) / (g_outside - g_inside);
+        let Some(gb) = g(b) else { return f64::NAN };
+        if gb < 0.0 {
+            (outside, g_outside) = (b, gb);
+            if stale == -1 {
+                g_inside *= 0.5;
+            }
+            stale = -1;
+        } else {
+            (inside, g_inside) = (b, gb);
+            if stale == 1 {
+                g_outside *= 0.5;
+            }
+            stale = 1;
+        }
+        if (outside - inside).abs() < tol || gb.abs() < 1e-9 {
+            return b;
+        }
+    }
+    f64::NAN
+}
+
+/// ln(1 + e^x) without overflow: e^x is infinite for x > 709
+fn softplus(x: f64) -> f64 {
+    if x > 0.0 {
+        x + (-x).exp().ln_1p()
+    } else {
+        x.exp().ln_1p()
+    }
 }
 
 fn sigmoid(x: f64) -> f64 {
@@ -1081,18 +1435,22 @@ fn sigmoid(x: f64) -> f64 {
 // Statistical distribution functions
 // ---------------------------------------------------------------------------
 
-use statrs::distribution::{ContinuousCDF, Normal, StudentsT};
+use statrs::distribution::{ChiSquared, ContinuousCDF, Normal, StudentsT};
 
 /// Upper-tail probability of the standard normal: P(Z > z)
+///
+/// The survival function, not `1 - cdf`: the subtraction rounds every p below ~2e-16 to
+/// exactly 0, which ranks the strongest associations as ties and hides how strong they are.
 fn normal_cdf_upper(z: f64) -> f64 {
     let n = Normal::new(0.0, 1.0).unwrap();
-    1.0 - n.cdf(z)
+    n.sf(z)
 }
 
-/// Upper-tail probability of Student's t distribution: P(T > t)
+/// Upper-tail probability of Student's t distribution: P(T > t), via the survival function
+/// for the same reason as `normal_cdf_upper`
 fn t_cdf_upper(t: f64, df: f64) -> f64 {
     let dist = StudentsT::new(0.0, 1.0, df).unwrap();
-    1.0 - dist.cdf(t)
+    dist.sf(t)
 }
 
 // ---------------------------------------------------------------------------
@@ -1120,7 +1478,7 @@ fn write_results(
                 header.push_str(&format!("\t{}_N\t{}_AvgSize\t{}_MaxSize", level, level, level));
             }
         }
-        header.push_str("\tPvalue_bonf");
+        header.push_str("\tPvalue_bonf\tFirth");
         writeln!(writer, "{}", header).unwrap();
     } else {
         writeln!(
@@ -1148,7 +1506,11 @@ fn write_results(
                     line.push_str(&format!("\t{}\t{:.3}\t{:.3}", gn, gavg, gmax));
                 }
             }
-            line.push_str(&format!("\t{}", r.pvalue_bonf.unwrap_or(f64::NAN)));
+            line.push_str(&format!(
+                "\t{}\t{}",
+                r.pvalue_bonf.unwrap_or(f64::NAN),
+                if r.firth { "yes" } else { "no" }
+            ));
             writeln!(writer, "{}", line).unwrap();
         } else {
             writeln!(
@@ -1238,5 +1600,165 @@ fn write_manhattan_plot(results: &[VariantResult], plot_path: &std::path::Path, 
 
     if !quiet {
         eprintln!("Manhattan plot written to: {}", plot_path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tail_probabilities_keep_precision() {
+        // P(Z > 10) = 7.62e-24; 1 - cdf gave exactly 0
+        let p = normal_cdf_upper(10.0);
+        assert!(p > 0.0 && (p / 7.619853024160527e-24 - 1.0).abs() < 1e-6, "{p:e}");
+        // Ordinary values are unchanged
+        assert!((normal_cdf_upper(1.959963984540054) - 0.025).abs() < 1e-9);
+        // t with 1000 df, t = 12: 2.162e-31 (scipy.stats.t.sf), not 0
+        let pt = t_cdf_upper(12.0, 1000.0);
+        assert!((pt / 2.16202869338729e-31 - 1.0).abs() < 1e-6, "{pt:e}");
+        assert!((t_cdf_upper(0.0, 10.0) - 0.5).abs() < 1e-12);
+    }
+
+    /// Design matrix (intercept, x) flattened row by row
+    fn design(x: &[f64]) -> Vec<f64> {
+        x.iter().flat_map(|&v| [1.0, v]).collect()
+    }
+
+    #[test]
+    fn test_logistic_without_separation_matches_glm() {
+        // Reference: R glm(y ~ x, family = binomial)
+        let x: Vec<f64> = (1..=10).map(f64::from).collect();
+        let y = [0., 0., 1., 0., 0., 1., 1., 0., 1., 1.];
+        let fit = fit_logistic(&design(&x), &y, 10, 2).unwrap();
+        assert!(!fit.needs_firth(), "no separation here: the standard fit stands");
+        assert!((fit.beta[1] - 0.443870536467).abs() < 1e-5);
+        assert!((fit.se[1] - 0.298085016976).abs() < 1e-5); // glm stops at a deviance tolerance of 1e-8
+        assert!((fit.pval[1] - 0.136467982498).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_one_huge_expansion_without_separation_keeps_standard_fit() {
+        // Overlapping groups (cases 9-2000 bp, controls 6-14) plus one 2 kb expansion: one
+        // fitted probability is 0 or 1 to machine precision, but the estimate exists and glm
+        // converges. Reference: glm(y ~ x, family = binomial), which warns but converges.
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        for i in 1..=60u32 {
+            let case = i % 2 == 0;
+            let v = 10.0 + 4.0 * (f64::from(i) * 1.7).sin() + if case { 3.0 } else { 0.0 };
+            x.push(if i == 60 { 2000.0 } else { v });
+            y.push(if case { 1.0 } else { 0.0 });
+        }
+        let fit = fit_logistic(&design(&x), &y, 60, 2).unwrap();
+        assert!(!fit.needs_firth(), "no separation: the standard fit stands");
+        assert!((fit.beta[1] / 0.334088551601 - 1.0).abs() < 1e-5, "{}", fit.beta[1]);
+        assert!((fit.se[1] / 0.104401664781 - 1.0).abs() < 1e-4, "{}", fit.se[1]);
+        assert!((fit.pval[1] / 0.00137412862458 - 1.0).abs() < 1e-3, "{}", fit.pval[1]);
+    }
+
+    #[test]
+    fn test_quasi_separation_is_detected() {
+        let x = [1., 2., 3., 4., 4., 5., 6., 7.];
+        let y = [0., 0., 0., 0., 1., 1., 1., 1.];
+        assert!(fit_logistic(&design(&x), &y, 8, 2).unwrap().needs_firth());
+    }
+
+    #[test]
+    fn test_complete_separation_is_detected() {
+        // glm() warns "fitted probabilities numerically 0 or 1" and reports p ~ 1
+        let x: Vec<f64> = (1..=6).map(f64::from).collect();
+        let y = [0., 0., 0., 1., 1., 1.];
+        let fit = fit_logistic(&design(&x), &y, 6, 2).unwrap();
+        assert!(fit.needs_firth());
+    }
+
+    /// Firth estimate, standard error and penalised-LRT p-value against R logistf 1.26.1
+    fn assert_matches_logistf(x_flat: &[f64], y: &[f64], p: usize, expected: [f64; 3]) -> FirthFit {
+        let fit = fit_firth(x_flat, y, y.len(), p).expect("Firth fit");
+        for (got, want, what) in [
+            (fit.beta, expected[0], "beta"),
+            (fit.se, expected[1], "se"),
+            (fit.pval, expected[2], "p"),
+        ] {
+            assert!((got / want - 1.0).abs() < 1e-4, "{what}: got {got}, logistf {want}");
+        }
+        fit
+    }
+
+    /// Profile 95% interval against logistf (ci.lower/ci.upper, method "Profile Likelihood")
+    fn assert_interval(fit: &FirthFit, lower: f64, upper: f64) {
+        for (got, want, what) in [(fit.lower, lower, "lower"), (fit.upper, upper, "upper")] {
+            assert!((got / want - 1.0).abs() < 1e-3, "{what}: got {got}, logistf {want}");
+        }
+    }
+
+    #[test]
+    fn test_firth_complete_separation_matches_logistf() {
+        // logistf(y ~ x): finite estimate where glm diverges
+        let x: Vec<f64> = (1..=6).map(f64::from).collect();
+        let y = [0., 0., 0., 1., 1., 1.];
+        let fit =
+            assert_matches_logistf(&design(&x), &y, 2, [1.1289119622, 0.7395341495, 0.0495378530]);
+        assert_interval(&fit, 0.001732603993, 6.070008168);
+    }
+
+    #[test]
+    fn test_firth_quasi_separation_matches_logistf() {
+        let x = [1., 2., 3., 4., 4., 5., 6., 7.];
+        let y = [0., 0., 0., 0., 1., 1., 1., 1.];
+        let fit =
+            assert_matches_logistf(&design(&x), &y, 2, [1.0500738697, 0.6510582199, 0.0315827226]);
+        assert_interval(&fit, 0.06874638926, 4.913643063);
+    }
+
+    #[test]
+    fn test_firth_handles_kilobase_expansions() {
+        // Mostly zeros and two expansions of 1.5 and 0.9 kb, as in real STR data: a trial step
+        // multiplied by 1500 used to overflow ln(1 + e^η) and fail the fit
+        let mut x = vec![0.0; 12];
+        x.extend([2., 0., 0., 1500., 0., 900.]);
+        let mut y = vec![0.0; 12];
+        y.extend([0., 1., 1., 1., 0., 1.]);
+        let fit = assert_matches_logistf(
+            &design(&x),
+            &y,
+            2,
+            [0.00279441831874, 0.0015325988634, 0.0229406565694],
+        );
+        assert_interval(&fit, 0.0003331356389, 0.008343640435);
+    }
+
+    #[test]
+    fn test_firth_converges_with_cohort_scale_predictors() {
+        // Repeat lengths of hundreds of bp and a PC-like covariate of +-40, n = 200: the score
+        // stays ~1e-2 at the optimum, so a convergence bound on the raw score never fired and
+        // ~1,000 cohort loci failed. Reference: logistf + logistftest(test = ~x - 1), 1 df.
+        let (mut flat, mut y) = (Vec::new(), Vec::new());
+        for i in 1..=200u32 {
+            let x = if i % 17 == 0 { f64::from(i) * 7.0 } else { 0.0 };
+            flat.extend([1.0, x, 40.0 * f64::from(i).sin()]);
+            y.push(if i % 3 == 0 || i % 17 == 0 { 1.0 } else { 0.0 });
+        }
+        let fit = assert_matches_logistf(
+            &flat,
+            &y,
+            3,
+            [0.00778114461819, 0.00411654812436, 3.34491363654e-05],
+        );
+        // logistf's own profile interval fails here (LAPACK dpotrf); it must at least agree
+        // with the p-value of 3e-5 and exclude 0, which the Wald interval did not
+        assert!(fit.lower > 0.0 && fit.upper > fit.beta, "{} {}", fit.lower, fit.upper);
+    }
+
+    #[test]
+    fn test_firth_with_covariate_matches_logistf() {
+        // logistf(y ~ x + z), converged with maxit = 1000 (the default 25 stops short here)
+        let x = [1., 2., 3., 4., 5., 6., 7., 8., 9., 10.];
+        let z = [0.5, -1., 2., 0.3, -0.7, 1.1, 0., -2., 0.9, 0.2];
+        let y = [0., 0., 0., 0., 0., 1., 1., 1., 1., 1.];
+        let flat: Vec<f64> = x.iter().zip(&z).flat_map(|(&a, &b)| [1.0, a, b]).collect();
+        let fit = assert_matches_logistf(&flat, &y, 3, [1.0060353487, 0.5664341798, 0.0073350624]);
+        assert_interval(&fit, 0.1658790324, 4.318186227);
     }
 }

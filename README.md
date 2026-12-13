@@ -885,6 +885,8 @@ sample2   -0.456789    0.567890   -0.678901   ...
 
 Perform statistical association testing for STRs or kmer frequencies from a combined file (from [`inquiSTR combine`](#inquistr-combine---multi-sample-analysis)). For each variant, a generalized linear model (GLM) is fitted with optional covariates: logistic regression for binary outcomes, linear regression for continuous outcomes. Results include effect sizes, confidence intervals, p-values, and Bonferroni-corrected p-values.
 
+For binary outcomes, a variant where a few samples (nearly) perfectly separate the groups, common for rare expansions, has no maximum-likelihood estimate: the odds ratio runs off to infinity and logistic regression does not converge. Such variants are refitted with Firth's penalised logistic regression, which gives a finite odds ratio; their p-value comes from a penalised likelihood-ratio test and their 95% interval is the profile penalised-likelihood interval (both as in R's `logistf`; a Wald interval is unreliable there). The `Firth` column (`yes`/`no`) marks them, and the run summary reports how many there were. Variants that pass the filters but cannot be fitted at all are counted in a warning rather than dropped silently.
+
 ```text
 Usage: inquiSTR association [OPTIONS] --input <INPUT> --phenocovar <PHENOCOVAR> --phenotype <PHENOTYPE> --out <OUT> --outcometype <OUTCOMETYPE>
 
