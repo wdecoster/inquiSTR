@@ -259,8 +259,9 @@ pub fn validate_str_header(header_fields: &[&str]) -> Result<usize, String> {
             ));
         }
 
-        let name_h1 = h1_col.trim_end_matches("_H1");
-        let name_h2 = h2_col.trim_end_matches("_H2");
+        // strip_suffix removes one suffix only: a sample may itself be named like `s_H1`
+        let name_h1 = h1_col.strip_suffix("_H1").unwrap_or(h1_col);
+        let name_h2 = h2_col.strip_suffix("_H2").unwrap_or(h2_col);
         if name_h1 != name_h2 {
             return Err(format!(
                 "Sample name mismatch for H1/H2 pair at columns {}-{}: '{}' vs '{}'",
@@ -273,4 +274,44 @@ pub fn validate_str_header(header_fields: &[&str]) -> Result<usize, String> {
     }
 
     Ok(n_samples)
+}
+
+/// Sample names from a header that passed `validate_str_header`: each H1 column without its
+/// `_H1` suffix. Exactly one suffix is removed, so a sample may itself be named like `well_H1`.
+pub fn str_sample_names(header_fields: &[&str], n_samples: usize) -> Vec<String> {
+    (0..n_samples)
+        .map(|i| {
+            let h1_col = header_fields[STR_FIXED_COLUMNS + i * 2];
+            h1_col.strip_suffix("_H1").unwrap_or(h1_col).to_string()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_str_header_sample_named_like_a_haplotype() {
+        // Sample names ending in _H1/_H2 (plate wells) must pair with their own columns
+        let header = [
+            "chromosome",
+            "begin",
+            "end",
+            "info",
+            "plate_H1_H1",
+            "plate_H1_H2",
+            "plate_H2_H1",
+            "plate_H2_H2",
+        ];
+        assert_eq!(validate_str_header(&header), Ok(2));
+        // pca and relate take the names from here
+        assert_eq!(str_sample_names(&header, 2), vec!["plate_H1", "plate_H2"]);
+    }
+
+    #[test]
+    fn test_validate_str_header_rejects_mismatched_pair() {
+        let header = ["chromosome", "begin", "end", "info", "a_H1", "b_H2"];
+        assert!(validate_str_header(&header).is_err());
+    }
 }

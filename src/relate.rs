@@ -155,12 +155,7 @@ fn parse_combined_file(combined: &std::path::Path) -> (GenotypeMatrix, Vec<Strin
     }
 
     // Extract sample names from validated header
-    let sample_names: Vec<String> = (0..n_samples)
-        .map(|i| {
-            let h1_col = header_fields[crate::filetype::STR_FIXED_COLUMNS + i * 2];
-            h1_col.trim_end_matches("_H1").to_string()
-        })
-        .collect();
+    let sample_names = crate::filetype::str_sample_names(&header_fields, n_samples);
 
     eprintln!("Found {} samples", n_samples);
 

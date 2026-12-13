@@ -230,7 +230,12 @@ pub fn extract_clean_sample_names(header_line: &str) -> Vec<String> {
     header_line
         .split('\t')
         .skip(crate::filetype::STR_FIXED_COLUMNS) // Skip chromosome, begin, end, info
-        .map(|s| s.replace("_H1", "").replace("_H2", ""))
+        .map(|s| {
+            s.strip_suffix("_H1")
+                .or_else(|| s.strip_suffix("_H2"))
+                .unwrap_or(s)
+                .to_string()
+        })
         .collect()
 }
 
@@ -336,5 +341,13 @@ mod tests {
         let header = "chromosome\tbegin\tend\tinfo\tsample1_H1\tsample1_H2\tsample2_H1\tsample2_H2";
         let samples = extract_clean_sample_names(header);
         assert_eq!(samples, vec!["sample1", "sample1", "sample2", "sample2"]);
+    }
+
+    #[test]
+    fn test_extract_clean_sample_names_keeps_h_suffix_in_name() {
+        // A plate well H1 can end up in a sample name: only the column suffix is removed
+        let header = "chromosome\tbegin\tend\tinfo\tplate_H1_H1\tplate_H1_H2\tx_H2y_H1\tx_H2y_H2";
+        let samples = extract_clean_sample_names(header);
+        assert_eq!(samples, vec!["plate_H1", "plate_H1", "x_H2y", "x_H2y"]);
     }
 }
