@@ -111,3 +111,20 @@ One row per tested variant, tab-separated, with a header line. For a binary outc
 | `Firth` | `yes` if logistic regression did not converge (separation) and the variant was refitted with Firth's penalised regression |
 
 For a continuous outcome: `VariantID`, `Beta`, `Beta_L95`, `Beta_U95`, `Beta_stdErr`, `Pvalue`, `N`, `AvgSize`, `MinSize`, `MaxSize`, `Pvalue_bonf` (linear regression, t test).
+
+## Recurrent loci (`recurrent`)
+
+One row per locus and group in which at least `--min-carriers` group members carry an outlier
+allele, sorted by `enrichment_p`. The metadata header records the inputs, the cohort size and
+the scan's carrier cap.
+
+| Column | Description |
+|--------|-------------|
+| `chromosome`, `begin`, `end`, `motif` | The locus |
+| `group`, `group_size` | The group and its number of samples in the groups file |
+| `carriers_group`, `carriers_total` | Carriers in the group, and at the locus in all groups |
+| `carriers_other` | Carriers in other groups as `group:n;...`, or `.` |
+| `enrichment_p` | One-sided hypergeometric tail: probability of at least this many group carriers among the locus's carriers. For ranking candidates, not a corrected test |
+| `median_length`, `median_score` | Median allele length (absolute bp, as in the outlier calls) and score (repeat units) of the group's carriers |
+| `capped` | `true` when the scan reported as many alleles as `--max-exceedance` allows, so further carriers may exist |
+| `samples` | The group's carriers |

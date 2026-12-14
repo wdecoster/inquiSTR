@@ -225,6 +225,7 @@ pub mod plot;
 pub mod prioritize;
 pub mod provenance;
 pub mod query;
+pub mod recurrent;
 pub mod relate;
 pub mod repeats;
 pub mod sample_info;
@@ -409,7 +410,10 @@ enum Commands {
         #[clap(long, value_parser, default_value_t = 0)]
         max_exceedance: usize,
 
-        /// Minimum score, in repeat units, for a result to be reported
+        /// Minimum score, in repeat units, for a result to be reported. For the percentile
+        /// method the score is measured across the widest drop in length below the allele,
+        /// within --max-exceedance + 1 alleles, so carriers of a shared expansion are measured
+        /// from the bulk rather than from each other
         #[clap(long, value_parser, default_value_t = 0.0)]
         min_units: f64,
 
@@ -812,6 +816,36 @@ enum Commands {
         /// Write the filtering funnel to this file as well as to stderr
         #[clap(long, value_parser)]
         funnel: Option<PathBuf>,
+    },
+    /// Rank loci where several members of one group carry an outlier allele
+    #[clap(arg_required_else_help = true)]
+    Recurrent {
+        /// Outlier calls produced by `inquiSTR outlier`. Run the scan with --max-exceedance at
+        /// least as high as the number of carriers you want to be able to see, minus one.
+        #[clap(value_parser, required = true)]
+        calls: PathBuf,
+
+        /// Two tab-separated columns, sample and group, with every scanned sample listed. The
+        /// samples in this file are the cohort the enrichment is computed against.
+        #[clap(long, value_parser, required = true)]
+        groups: PathBuf,
+
+        /// Output file; writes to stdout when omitted. A .gz suffix compresses the output
+        #[clap(short, long, value_parser)]
+        output: Option<PathBuf>,
+
+        /// Report a locus for a group when at least this many group members are carriers
+        #[clap(long, value_parser, default_value_t = 2)]
+        min_carriers: usize,
+
+        /// Count a call as a carrier only when its score exceeds this many repeat units
+        #[clap(long, value_parser, default_value_t = 0.0)]
+        min_units: f64,
+
+        /// Comma-separated groups counted in the cohort but not reported as the group of
+        /// interest, such as controls or samples without a label
+        #[clap(long, value_parser, value_delimiter = ',')]
+        background: Vec<String>,
     },
     /// Summarise a combined file per locus and compute the length-variability index
     #[clap(arg_required_else_help = true)]
@@ -1257,6 +1291,16 @@ fn main() {
                 min_locus_alleles,
                 sample_outlier_factor,
                 funnel,
+            });
+        }
+        Commands::Recurrent { calls, groups, output, min_carriers, min_units, background } => {
+            recurrent::recurrent(recurrent::RecurrentConfig {
+                calls,
+                groups,
+                output,
+                min_carriers,
+                min_units,
+                background,
             });
         }
         Commands::Varindex { combined, output, threads, min_bin_size, min_alleles, tmpdir } => {

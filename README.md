@@ -33,6 +33,7 @@ For detailed options, presets and additional commands, see the full documentatio
   - [inquiSTR varindex - Locus Variability Index](#inquistr-varindex---locus-variability-index)
   - [inquiSTR outlier - Outlier Detection](#inquistr-outlier---outlier-detection)
   - [inquiSTR prioritize - Rank Candidates per Sample](#inquistr-prioritize---rank-candidates-per-sample)
+  - [inquiSTR recurrent - Loci Shared by a Group](#inquistr-recurrent---loci-shared-by-a-group)
   - [inquiSTR annotate - External Population Annotation](#inquistr-annotate---external-population-annotation)
   - [inquiSTR histogram - Data Visualization](#inquistr-histogram---data-visualization)
   - [inquiSTR plot - Group Comparison Plots](#inquistr-plot---group-comparison-plots)
@@ -591,6 +592,18 @@ larger than you want.
 conditions such as RFC1 or FXN, where the *shorter* allele being long is the signal; `max` would
 miss those entirely.
 
+**Shared expansions:** with `--max-exceedance N`, an allele is reported when at most `N`
+reference alleles are at least as long, so up to `N + 1` carriers of one expansion can be
+reported (with `--zygosity max` or `min`, one allele per sample; under `both` a homozygous carrier
+counts twice). If more than `N + 1` carry it, the shorter carriers are not reported, and
+carriers tied at that boundary are all left out. The score is measured across the widest drop in
+length below the allele, among the `N + 1` longest reference alleles (`score_ref` in the evidence
+column): a group of carriers far above everyone else is measured from the bulk rather than from
+each other, so `--min-units` keeps them. With `N = 0` the score is the distance to the longest
+other allele. On a noisy tail the widest drop can lie further down as `N` grows, so small scores
+become optimistic: set `--min-units` well above the noise of a locus and treat it as a coarse
+filter.
+
 **Related samples:** siblings sharing an expanded allele suppress each other's significance. Pass
 `--related` with one group per line to exclude group members from each other's reference.
 
@@ -636,6 +649,41 @@ default. Inspect your own data before setting it.
 
 ```bash
 inquiSTR prioritize calls.tsv.gz --index cohort.stats.gz --top-index-pct 5 -o shortlist.tsv
+```
+
+### `inquiSTR recurrent` - Loci Shared by a Group
+
+Find loci where several members of one group, such as a disease subtype, carry an outlier allele,
+more often than their share of the cohort predicts. Each locus and group gets a one-sided
+hypergeometric p-value: given the carriers at the locus, how surprising it is that this many
+belong to the group. A noisy locus where many samples are outliers earns nothing. Use it to find
+candidates in a cohort too small for association testing; ancestry, batch or contributing site
+that differ between groups produce enrichment too, so check the carriers.
+
+Carriers come from `inquiSTR outlier`, which reports at most `--max-exceedance + 1` carriers per
+locus: set it above the largest recurrence you want to see, and use `--zygosity max`. Loci at that
+cap are flagged in the `capped` column; their p-values undercount, as further carriers were not
+reported. The flag can miss carriers tied at the cap or removed by the scan's own `--min-units`,
+so leave `--min-units` to this step. Samples not called at a locus count as non-carriers. The groups file should list
+exactly the scanned samples. The p-values are for ranking: the rows written are already selected
+on their counts, so their number is not a multiple-testing denominator.
+
+```text
+Usage: inquiSTR recurrent [OPTIONS] --groups <GROUPS> <CALLS>
+
+Options:
+      --groups <GROUPS>             sample and group, tab-separated; every scanned sample listed
+      --min-carriers <N>            carriers needed in the group [default: 2]
+      --min-units <MIN_UNITS>       count a call only when its score exceeds this [default: 0]
+      --background <GROUPS>         comma-separated groups counted but not reported (controls)
+  -o, --output <OUTPUT>             output file; stdout when omitted, .gz compresses
+```
+
+**Example:**
+
+```bash
+inquiSTR outlier combined.tsv.gz --zygosity max --max-exceedance 20 -o calls.tsv.gz
+inquiSTR recurrent calls.tsv.gz --groups subtypes.tsv --min-units 5 --background control -o recurrent.tsv
 ```
 
 ### `inquiSTR annotate` - External Population Annotation

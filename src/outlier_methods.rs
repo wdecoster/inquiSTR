@@ -57,6 +57,11 @@ pub enum Evidence {
         at_least: usize,
         /// Longest reference allele
         ref_max: f64,
+        /// The reference allele the score is measured from: the one below the widest gap among
+        /// the reference alleles no longer than the query, within the `max_exceedance + 1`
+        /// longest of the reference. Carriers of a shared expansion are then measured from the bulk rather
+        /// than from each other. Equal to `ref_max` when `max_exceedance` is 0.
+        score_ref: f64,
         /// Finest significance this reference size can resolve, 1/(ref_n + 1)
         alpha_floor: f64,
         /// True when the reference maximum equals the nominal high percentile, meaning a
@@ -84,13 +89,22 @@ impl Evidence {
     /// only the serialisation at the boundary.
     pub fn render(&self) -> String {
         match self {
-            Evidence::Exceedance { ref_n, greater, at_least, ref_max, alpha_floor, saturated } => {
+            Evidence::Exceedance {
+                ref_n,
+                greater,
+                at_least,
+                ref_max,
+                score_ref,
+                alpha_floor,
+                saturated,
+            } => {
                 format!(
-                    "ref_n={};greater={};at_least={};ref_max={};alpha_floor={:.3e}{}",
+                    "ref_n={};greater={};at_least={};ref_max={};score_ref={};alpha_floor={:.3e}{}",
                     ref_n,
                     greater,
                     at_least,
                     ref_max,
+                    score_ref,
                     alpha_floor,
                     if *saturated { ";saturated=true" } else { "" }
                 )
@@ -137,15 +151,42 @@ pub struct LocusReference<'a> {
 }
 
 impl LocusReference<'_> {
-    /// Largest reference allele once `excluded` values have been removed, one occurrence each.
-    fn max_excluding(&self, excluded: &[f64]) -> f64 {
+    /// The reference allele below the widest drop in length, scanning down from `query` through
+    /// the reference (with `excluded` removed) as far as its `shared + 1` longest alleles.
+    /// `greater` is the number of reference alleles longer than `query`, which are skipped.
+    /// NaN when no reference allele is in reach.
+    fn below_widest_gap(&self, query: f64, excluded: &[f64], greater: usize, shared: usize) -> f64 {
+        let mut above = query;
+        let mut best: Option<(f64, f64)> = None;
+        for rank in greater..=shared {
+            let v = self.nth_largest_excluding(excluded, rank);
+            if v.is_nan() {
+                break;
+            }
+            let gap = above - v;
+            // Ties keep the shallower gap, the more conservative reference
+            if best.is_none_or(|(g, _)| gap > g) {
+                best = Some((gap, v));
+            }
+            above = v;
+        }
+        best.map_or(f64::NAN, |(_, v)| v)
+    }
+
+    /// The `(n + 1)`-th largest reference allele once `excluded` values have been removed, one
+    /// occurrence each: `n = 0` gives the maximum. NaN when fewer alleles remain.
+    fn nth_largest_excluding(&self, excluded: &[f64], n: usize) -> f64 {
         let mut skip: Vec<f64> = excluded.to_vec();
+        let mut remaining = n;
         for &v in self.sorted.iter().rev() {
             if let Some(pos) = skip.iter().position(|&s| s == v) {
                 skip.swap_remove(pos);
                 continue;
             }
-            return v;
+            if remaining == 0 {
+                return v;
+            }
+            remaining -= 1;
         }
         f64::NAN
     }
@@ -168,14 +209,37 @@ fn tail_counts(sorted: &[f64], query: f64, excluded: &[f64]) -> (usize, usize) {
 /// reference so that a carrier cannot define the threshold they are measured against. Without
 /// this, an individual holding the longest allele at a locus is never remarkable — which is
 /// precisely the individual the scan exists to find.
-pub fn score_exceedance(reference: &LocusReference, query: f64, excluded: &[f64]) -> OutlierResult {
+///
+/// `shared` is how many other alleles may be at least as long (the scan's `--max-exceedance`).
+/// Measured from the longest other allele, every carrier of an expansion shared by two or more
+/// samples would be scored against another carrier, come out at or below zero, and be removed
+/// by any minimum score: a recurrent expansion, the strongest signal there is, would be
+/// invisible. Measured from a fixed rank instead, every allele in the upper tail would gain a
+/// score inflated by however long that tail is. So the score is measured across the widest gap:
+/// among the reference alleles no longer than the query, within the `shared + 1` longest of
+/// the reference, take the one below the largest drop in length. A cluster of carriers far
+/// above the bulk is measured from the bulk; an allele on a smooth tail is measured from its
+/// neighbour. With `shared = 0` this is the longest other allele.
+pub fn score_exceedance(
+    reference: &LocusReference,
+    query: f64,
+    excluded: &[f64],
+    shared: usize,
+) -> OutlierResult {
     let ref_n = reference.sorted.len().saturating_sub(excluded.len());
     let (greater, at_least) = tail_counts(reference.sorted, query, excluded);
-    let ref_max = reference.max_excluding(excluded);
+    let ref_max = reference.nth_largest_excluding(excluded, 0);
+    // An allele with more than `shared` longer alleles cannot pass the gate; it is measured
+    // from the longest, which gives it a negative score
+    let score_ref = if greater > shared {
+        ref_max
+    } else {
+        reference.below_widest_gap(query, excluded, greater, shared)
+    };
     let alpha_floor = 1.0 / (ref_n as f64 + 1.0);
     let significance = (at_least as f64 + 1.0) / (ref_n as f64 + 1.0);
-    let score = if ref_max.is_finite() {
-        (query - ref_max) / reference.motif_len
+    let score = if score_ref.is_finite() {
+        (query - score_ref) / reference.motif_len
     } else {
         f64::NAN
     };
@@ -187,6 +251,7 @@ pub fn score_exceedance(reference: &LocusReference, query: f64, excluded: &[f64]
             greater,
             at_least,
             ref_max,
+            score_ref,
             alpha_floor,
             saturated: false,
         },
@@ -358,10 +423,10 @@ mod tests {
         let (sorted, sum, sumsq) = refr(&[10.0, 10.0, 11.0, 12.0, 12.0, 90.0]);
         let r = LocusReference { sorted: &sorted, sum, sumsq, motif_len: 3.0 };
 
-        let without = score_exceedance(&r, 90.0, &[]);
+        let without = score_exceedance(&r, 90.0, &[], 0);
         assert_eq!(without.score, 0.0, "self-inclusion makes the carrier look ordinary");
 
-        let with = score_exceedance(&r, 90.0, &[90.0]);
+        let with = score_exceedance(&r, 90.0, &[90.0], 0);
         assert!(with.score > 0.0, "exclusion must reveal the carrier");
         assert_eq!(with.score, (90.0 - 12.0) / 3.0);
         if let Evidence::Exceedance { greater, at_least, ref_max, ref_n, .. } = with.evidence {
@@ -379,7 +444,7 @@ mod tests {
         let (sorted, sum, sumsq) = refr(&[5.0, 5.0, 6.0, 40.0, 41.0]);
         let r = LocusReference { sorted: &sorted, sum, sumsq, motif_len: 1.0 };
         // A sibling pair effect in miniature: the sample carries both long alleles
-        let res = score_exceedance(&r, 41.0, &[40.0, 41.0]);
+        let res = score_exceedance(&r, 41.0, &[40.0, 41.0], 0);
         if let Evidence::Exceedance { ref_max, ref_n, .. } = res.evidence {
             assert_eq!(ref_max, 6.0, "the sample's other long allele must not remain");
             assert_eq!(ref_n, 3);
@@ -389,10 +454,59 @@ mod tests {
     }
 
     #[test]
+    fn test_shared_expansion_is_measured_from_the_bulk() {
+        let (sorted, sum, sumsq) = refr(&[10.0, 11.0, 12.0, 12.0, 60.0, 62.0, 64.0]);
+        let r = LocusReference { sorted: &sorted, sum, sumsq, motif_len: 2.0 };
+        for q in [60.0, 62.0, 64.0] {
+            let res = score_exceedance(&r, q, &[q], 2);
+            assert_eq!(res.score, (q - 12.0) / 2.0);
+            if let Evidence::Exceedance { ref_max, score_ref, .. } = res.evidence {
+                assert_eq!(score_ref, 12.0);
+                assert!(ref_max >= 62.0, "ref_max still reports the longest other allele");
+            } else {
+                panic!("wrong evidence variant");
+            }
+            // Measured from the longest other allele, a co-carrier, the score collapses
+            assert!(score_exceedance(&r, q, &[q], 0).score <= 2.0);
+        }
+    }
+
+    #[test]
+    fn test_smooth_tail_is_not_inflated_by_a_high_max_exceedance() {
+        // Evenly spaced alleles: no gap stands out, so each is measured from its neighbour
+        // however far down the gate allows.
+        let v: Vec<f64> = (0..30).map(|i| i as f64 * 3.0).collect();
+        let (sorted, sum, sumsq) = refr(&v);
+        let r = LocusReference { sorted: &sorted, sum, sumsq, motif_len: 3.0 };
+        assert_eq!(score_exceedance(&r, 87.0, &[87.0], 20).score, 1.0);
+        assert_eq!(score_exceedance(&r, 87.0, &[87.0], 0).score, 1.0);
+    }
+
+    #[test]
+    fn test_lone_carrier_above_a_long_tail_keeps_its_strict_score() {
+        let (sorted, sum, sumsq) = refr(&[30.0, 33.0, 36.0, 39.0, 75.0, 120.0]);
+        let r = LocusReference { sorted: &sorted, sum, sumsq, motif_len: 3.0 };
+        let strict = score_exceedance(&r, 120.0, &[120.0], 0).score;
+        let loose = score_exceedance(&r, 120.0, &[120.0], 4).score;
+        assert_eq!(strict, 15.0);
+        assert_eq!(loose, strict, "the widest gap below 120 is the one to 75");
+        // 75 is far above the bulk, and is measured from it
+        assert_eq!(score_exceedance(&r, 75.0, &[75.0], 4).score, 12.0);
+    }
+
+    #[test]
+    fn test_gap_reference_skips_the_samples_own_alleles() {
+        // The sample carries 80 and 90; under `both` its 80 must not become the reference
+        let (sorted, sum, sumsq) = refr(&[10.0, 11.0, 12.0, 80.0, 90.0]);
+        let r = LocusReference { sorted: &sorted, sum, sumsq, motif_len: 1.0 };
+        assert_eq!(score_exceedance(&r, 90.0, &[80.0, 90.0], 2).score, 78.0);
+    }
+
+    #[test]
     fn test_monomorphic_locus_yields_no_margin() {
         let (sorted, sum, sumsq) = refr(&[20.0; 8]);
         let r = LocusReference { sorted: &sorted, sum, sumsq, motif_len: 4.0 };
-        let res = score_exceedance(&r, 20.0, &[20.0, 20.0]);
+        let res = score_exceedance(&r, 20.0, &[20.0, 20.0], 0);
         assert_eq!(res.score, 0.0, "everyone tied at the top must score zero, not top rank");
     }
 
@@ -400,7 +514,7 @@ mod tests {
     fn test_alpha_floor_reports_resolution_limit() {
         let (sorted, sum, sumsq) = refr(&(0..100).map(|i| i as f64).collect::<Vec<_>>());
         let r = LocusReference { sorted: &sorted, sum, sumsq, motif_len: 1.0 };
-        let res = score_exceedance(&r, 500.0, &[]);
+        let res = score_exceedance(&r, 500.0, &[], 0);
         if let Evidence::Exceedance { alpha_floor, ref_n, .. } = res.evidence {
             assert_eq!(ref_n, 100);
             assert!((alpha_floor - 1.0 / 101.0).abs() < 1e-12);
@@ -418,8 +532,8 @@ mod tests {
         let (sorted, sum, sumsq) = refr(&[10.0, 10.0, 10.0]);
         let tri = LocusReference { sorted: &sorted, sum, sumsq, motif_len: 3.0 };
         let pen = LocusReference { sorted: &sorted, sum, sumsq, motif_len: 5.0 };
-        assert_eq!(score_exceedance(&tri, 40.0, &[]).score, 10.0);
-        assert_eq!(score_exceedance(&pen, 40.0, &[]).score, 6.0);
+        assert_eq!(score_exceedance(&tri, 40.0, &[], 0).score, 10.0);
+        assert_eq!(score_exceedance(&pen, 40.0, &[], 0).score, 6.0);
     }
 
     #[test]
@@ -450,7 +564,7 @@ mod tests {
         // exposes only continuous quantities and diagnostics.
         let (sorted, sum, sumsq) = refr(&[1.0, 2.0, 3.0]);
         let r = LocusReference { sorted: &sorted, sum, sumsq, motif_len: 1.0 };
-        let res = score_exceedance(&r, 99.0, &[]);
+        let res = score_exceedance(&r, 99.0, &[], 0);
         assert!(res.score.is_finite() && res.significance.is_finite());
     }
 }

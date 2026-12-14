@@ -546,7 +546,9 @@ fn scan_locus(
         let mut passing = 0usize;
         for (label, value) in candidates {
             let result = match config.method {
-                Method::Percentile => score_exceedance(&reference, value, &excluded),
+                Method::Percentile => {
+                    score_exceedance(&reference, value, &excluded, config.max_exceedance)
+                }
                 Method::Zscore => {
                     score_moment(&reference, value, &excluded, false, locus.median, locus.mad)
                 }
@@ -708,6 +710,10 @@ pub fn scan(config: ScanConfig) {
     writeln!(out, "# max_exceedance={}", config.max_exceedance).unwrap();
     writeln!(out, "# min_units={}", config.min_units).unwrap();
     writeln!(out, "# samples={}", n_samples).unwrap();
+    let scanned = keep
+        .as_ref()
+        .map_or(n_samples, |k| k.iter().filter(|f| **f).count());
+    writeln!(out, "# scanned_samples={}", scanned).unwrap();
     writeln!(out, "# report_dropout={}", config.report_dropout).unwrap();
     writeln!(
         out,
@@ -986,5 +992,67 @@ mod tests {
         assert_eq!(scan_locus(&l, &c, &names(3), &None, &None).len(), 1);
         c.min_units = 2.5;
         assert!(scan_locus(&l, &c, &names(3), &None, &None).is_empty());
+    }
+
+    fn score_of(rows: &[Row], sample: &str) -> f64 {
+        rows.iter()
+            .find(|r| r.sample == sample)
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap()
+            .score
+    }
+
+    #[test]
+    fn test_shared_expansion_survives_min_units() {
+        // s3, s4 and s5 share an expansion of about +60 bp; the rest sit at 0 to +3.
+        let line = "chr1\t0\t30\tCAG\t0\t0\t0\t3\t3\t0\t60\t0\t63\t0\t66\t0";
+        let l = parse_locus(line, 6).unwrap();
+        let mut c =
+            ScanConfig { zygosity: Zygosity::Max, max_exceedance: 2, ..cfg(Method::Percentile) };
+        c.min_units = 5.0;
+        let rows = scan_locus(&l, &c, &names(6), &None, &None);
+        let mut carriers: Vec<&str> = rows.iter().map(|r| r.sample.as_str()).collect();
+        carriers.sort_unstable();
+        assert_eq!(carriers, vec!["s3", "s4", "s5"]);
+        // all three measured from the longest non-carrier, 33 bp in absolute length
+        assert_eq!(score_of(&rows, "s3"), (90.0 - 33.0) / 3.0);
+        assert_eq!(score_of(&rows, "s5"), (96.0 - 33.0) / 3.0);
+        // with the default gate only the longest is reported, and only by a small margin
+        c.max_exceedance = 0;
+        assert!(scan_locus(&l, &c, &names(6), &None, &None).is_empty());
+    }
+
+    #[test]
+    fn test_high_max_exceedance_does_not_promote_a_smooth_tail() {
+        // Lengths 30, 33, 36, 39, then 75 and 120. With room for four co-carriers every allele
+        // above the lowest passes the gate, but only the two beyond the jump score highly.
+        let line = "chr1\t0\t30\tCAG\t0\t0\t3\t3\t6\t6\t9\t9\t45\t45\t90\t90";
+        let l = parse_locus(line, 6).unwrap();
+        let mut c =
+            ScanConfig { zygosity: Zygosity::Max, max_exceedance: 4, ..cfg(Method::Percentile) };
+        let rows = scan_locus(&l, &c, &names(6), &None, &None);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(score_of(&rows, "s5"), 15.0, "same as with the default gate");
+        assert_eq!(score_of(&rows, "s4"), 12.0);
+        assert_eq!(score_of(&rows, "s1"), 1.0);
+        c.min_units = 5.0;
+        assert_eq!(scan_locus(&l, &c, &names(6), &None, &None).len(), 2);
+    }
+
+    #[test]
+    fn test_unreported_carrier_is_not_the_score_reference() {
+        // s1 and s2 share the expansion; only s2 is requested. s1 still belongs to s2's
+        // reference, but s2 is measured from below the gap, not from s1.
+        let line = "chr1\t0\t30\tCAG\t0\t0\t60\t0\t63\t0\t0\t0";
+        let l = parse_locus(line, 4).unwrap();
+        let c =
+            ScanConfig { zygosity: Zygosity::Max, max_exceedance: 1, ..cfg(Method::Percentile) };
+        let keep = Some(vec![false, false, true, false]);
+        let rows = scan_locus(&l, &c, &names(4), &keep, &None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].sample, "s2");
+        assert_eq!(score_of(&rows, "s2"), (93.0 - 30.0) / 3.0);
     }
 }

@@ -21,7 +21,7 @@ Metadata lines must appear before any data or column headers. The system is desi
 All output files include these standard metadata fields:
 
 - **file_type**: One of `individual_call`, `combined_call`, `individual_kmer`, `combined_kmer`,
-  `target_kmer`, `locus_stats`, `outlier_calls`, or `prioritized_calls`
+  `target_kmer`, `locus_stats`, `outlier_calls`, `prioritized_calls`, or `recurrent_loci`
 - **version**: inquiSTR version (from Cargo.toml)
 - **command**: The subcommand that generated the file (`call`, `combine`, or `kmer`)
 
@@ -61,6 +61,8 @@ computes each one once rather than once per sample.
 - `method`, `zygosity`, `reference`, `leave_one_out`: how alleles were scored
 - `score_units`: always `repeat_units`
 - `max_exceedance`, `min_units`: the reporting gate
+- `samples`, `scanned_samples`: sample columns in the input, and how many of them were scanned
+  (fewer with `--sample`)
 
 **kmer command:**
 - `klength`: Maximum kmer length analyzed
@@ -106,10 +108,24 @@ The following file types are defined:
      how many of its alleles cleared the gate, so per-allele counts can be reconstructed
    - `event` is `outlier` or `dropout`; `score` is in repeat units so that it is comparable
      across loci; `evidence` carries method-specific diagnostics such as the reference size and
-     how many reference alleles were exceeded
+     how many reference alleles were exceeded. For the percentile method `score_ref` is the
+     reference allele the score is measured from: the one below the widest drop in length among
+     the reference alleles no longer than the call, within the `max_exceedance + 1` longest
+     (equal to `ref_max` when `max_exceedance` is 0)
 
 8. **prioritized_calls** - Per-sample ranked candidates, written by `prioritize`
    - Format: `sample\trank\tchromosome\tbegin\tend\tmotif\tevent\tallele\tlength\tscore\tsignificance\tlocus_index\tlocus_alleles\texternal_index\tsample_flag\tevidence`
+
+9. **recurrent_loci** - Loci with several outlier carriers in one group, written by `recurrent`
+   - Metadata: `calls`, `groups`, `cohort_size`, `min_carriers`, `min_units`, `background`,
+     `carrier_cap` (`max_exceedance + 1` of the scan, or `none`), `rows` (rows written)
+   - Format: `chromosome\tbegin\tend\tmotif\tgroup\tgroup_size\tcarriers_group\tcarriers_total\tcarriers_other\tenrichment_p\tmedian_length\tmedian_score\tcapped\tsamples`
+   - One row per locus and group with at least `min_carriers` carriers, sorted by
+     `enrichment_p`; `carriers_other` lists the other groups' carriers as `group:n;...`;
+     `capped` is `true` when as many alleles passed the scan's gate as it allows, so more samples
+     may carry the expansion than are counted and the p-value is not exact (carriers tied at the
+     cap, or removed by the scan's `--min-units`, can be missed without the flag). `enrichment_p` is a
+     one-sided hypergeometric tail, for ranking
 
 ## Implementation Details
 
